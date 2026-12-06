@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vasketid
 // @namespace    vasketid.nikolaj
-// @version      0.10.5
+// @version      0.10.6
 // @description  Mobilvenligt UI til vasketur.dk (Electrolux web booking): find tid i dine foretrukne vaskerier, book flere maskiner på én gang, se dagens ledige tider.
 // @match        https://web.vasketur.dk/DB0073/*
 // @grant        none
@@ -25,7 +25,7 @@
   const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, maj: 4, jun: 5, jul: 6, aug: 7, sep: 8, okt: 9, nov: 10, dec: 11 };
   const NEXT_BTN = 'ctl00$ContentPlaceHolder1$btCalendarNext';
   const HELP_URL = 'https://bettelej.github.io/vasketid/';
-  const VERSION = '0.10.5'; // skal matche @version øverst
+  const VERSION = '0.10.6'; // skal matche @version øverst
   const SCRIPT_URL = 'https://bettelej.github.io/vasketid/vasketid.user.js';
   // Vaskerierne i den rækkefølge de ligger ned ad bakken – bruges når der skal vises en neutral liste.
   const HILL_ORDER = ['Sokkelundsvej', 'Rytterbakken', 'Svendelodden', 'Mesterstien', 'Smedetoften'];
@@ -1850,8 +1850,8 @@
         if (!opt.disabled) { freeFrom = r.from; break; }
         else bookedTil = r.to;
       }
-      if (freeFrom) return { name, cls: 'ok', label: 'Ledig', sub: `fra kl. ${shortTime(freeFrom)}` };
-      if (bookedTil) return { name, cls: 'res', label: 'Booket', sub: `til kl. ${shortTime(bookedTil)}` };
+      if (freeFrom) return { name, cls: 'neu', label: 'Ledig', sub: `fra kl. ${shortTime(freeFrom)}` };
+      if (bookedTil) return { name, cls: 'neu', label: 'Booket', sub: `til kl. ${shortTime(bookedTil)}` };
       return { name, cls: 'run', label: 'Booket', sub: 'resten af dagen' };
     });
     const free = tiles.filter((t) => t.cls === 'ok').length;
@@ -2387,7 +2387,7 @@
   #vt-root .machines{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:6px}
   #vt-root .mach{border-radius:12px;padding:10px;text-align:center}
   #vt-root .m-name{font-weight:700;font-size:15px} #vt-root .m-state{font-size:13px;font-weight:600} #vt-root .m-sub{font-size:12px;opacity:.85;margin-top:2px}
-  #vt-root .mach.ok{background:var(--okbg);color:var(--ok)} #vt-root .mach.res{background:var(--resbg);color:var(--res)} #vt-root .mach.run{background:var(--runbg);color:var(--run)}
+  #vt-root .mach.neu{background:var(--card);color:var(--fg);border:1px solid var(--line)} #vt-root .mach.ok{background:var(--okbg);color:var(--ok)} #vt-root .mach.res{background:var(--resbg);color:var(--res)} #vt-root .mach.run{background:var(--runbg);color:var(--run)}
   #vt-root .nowline{margin:4px 0 8px} #vt-root .grid-sk{height:80px;margin-top:4px}
   #vt-root .status-btn{margin:4px 0 8px}
   #vt-root .note{display:flex;gap:10px;align-items:center;background:var(--soft);color:var(--accent);border-radius:12px;padding:12px;margin-bottom:12px;font-size:14px}
