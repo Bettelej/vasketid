@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vasketid
 // @namespace    vasketid.nikolaj
-// @version      0.11.0
+// @version      0.11.1
 // @description  Mobilvenligt UI til vasketur.dk (Electrolux web booking): find tid i dine foretrukne vaskerier, book flere maskiner på én gang, se dagens ledige tider.
 // @match        https://web.vasketur.dk/DB0073/*
 // @grant        none
@@ -25,7 +25,7 @@
   const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, maj: 4, jun: 5, jul: 6, aug: 7, sep: 8, okt: 9, nov: 10, dec: 11 };
   const NEXT_BTN = 'ctl00$ContentPlaceHolder1$btCalendarNext';
   const HELP_URL = 'https://bettelej.github.io/vasketid/';
-  const VERSION = '0.11.0'; // skal matche @version øverst
+  const VERSION = '0.11.1'; // skal matche @version øverst
   const SCRIPT_URL = 'https://bettelej.github.io/vasketid/vasketid.user.js';
   // Vaskerierne i den rækkefølge de ligger ned ad bakken – bruges når der skal vises en neutral liste.
   const HILL_ORDER = ['Sokkelundsvej', 'Rytterbakken', 'Svendelodden', 'Mesterstien', 'Smedetoften'];
@@ -651,6 +651,8 @@
     const t0 = Date.now();
     // GetMachineGroups (tørretumblere) tager normalt 10–15 s og har sin egen besked – det må ikke tænde "langsom".
     const live = op === 'GetMachineGroups';
+    // Login tager 4–5 s selv på godt net (målt mod den rigtige server) – det er ikke "langsom".
+    const limit = live ? 25000 : op === 'Login' ? 10000 : 4000;
     let r;
     try {
       r = DEMO ? await demoFetch(op, params, ctrl.signal) : await fetch(API_URL, {
@@ -659,7 +661,7 @@
       });
       diagLog({ k: 'api', op, ms: Date.now() - t0, st: r.status });
       // Går et kald hurtigt, forsvinder beskeden om langsomhed igen.
-      if (Date.now() - t0 > (live ? 25000 : 4000)) markSlow();
+      if (Date.now() - t0 > limit) markSlow();
       else if (!live) slowUntil = 0;
     } catch (e) {
       diagLog({ k: 'api', op, ms: Date.now() - t0, st: errText(e) });
@@ -855,8 +857,8 @@
     return mg;
   }
 
-  async function apiMachines(term, week, cellId) {
-    return apiMachinesAt(term, await apiRef(term, week, cellId));
+  async function apiMachines(term, week, cellId, counters = true) {
+    return apiMachinesAt(term, await apiRef(term, week, cellId), counters);
   }
 
   async function apiBookMany(term, week, cellId, labels, onProgress) {
@@ -1022,6 +1024,7 @@
     S.loading = true;
     S.error = '';
     render();
+    const statusSkip = new Set(); // tidsrum, der fejlede under Opdatér – prøves ikke igen i samme omgang
     refreshing = (async () => {
       const t0 = Date.now();
       try {
@@ -1030,6 +1033,9 @@
           await loadCalendar(term, 0);
           const w1 = S.cal[term + '|1'];
           if (!w1 || w1.at < t0) await loadCalendar(term, 1); // API'et har allerede hentet uge 2
+          // På Status: slå vaskeriets maskiner op nu, mens serveren står på det. Ellers skal hvert vaskeri vælges
+          // igen bagefter (tre kald pr. skift).
+          if (await statusForTerm(term, statusSkip) === 'stop') break;
         }
         timings.push({ label: 'opdatér alt', via: apiReady() ? 'api' : 'web', ms: Date.now() - t0 });
         S.bookingsAt = Date.now();
@@ -1041,7 +1047,7 @@
         refreshing = null;
         render();
       }
-      loadStatusMachines();
+      loadStatusMachines(statusSkip);
     })();
     return refreshing;
   }
@@ -1170,7 +1176,8 @@
     () => apiMachines(term, week, cellId), () => withSession(() => startBooking(term, week, cellId)), 'maskinvalg');
   // Til Status: en API-fejl her må ikke slå API'et fra resten af sessionen (så bliver alt langsomt via websiderne).
   const statusMachinesFor = (term, cellId) => viaApi(
-    () => apiMachines(term, 0, cellId), () => withSession(() => startBooking(term, 0, cellId)), 'maskinvalg status', true, true);
+    // Status behøver ikke din kvote (GetBookMachineGroupsCountersLeft) – det sparer et kald pr. tidsrum.
+    () => apiMachines(term, 0, cellId, false), () => withSession(() => startBooking(term, 0, cellId)), 'maskinvalg status', true, true);
   const cancelFor = (term, keys) => viaApi(
     () => apiCancelMany(term, keys), () => withSession(() => cancelMany(term, keys)), `afbestil ${keys.length}`)
     .finally(() => forgetTerm(term));
@@ -1839,39 +1846,60 @@
     }
     return null;
   }
-  async function loadStatusMachines() {
+  // Slår de manglende tidsrum op for ét vaskeri. 'stop' = login-fejl o.l. – stop hele runden.
+  async function probeTerm(term, skip) {
+    for (let r = nextProbe(term, skip); r && S.tab === 'status'; r = nextProbe(term, skip)) {
+      const key = statusKey(term, r.from);
+      statusLoading = term + '|' + r.from;
+      render();
+      const once = () => serial(() => (S.tab === 'status' ? statusMachinesFor(term, r.id) : Promise.reject(new VtError('LEFT', ''))));
+      try {
+        // vasketur.dk svarer ikke altid – prøv op til to gange til, før tidsrummet opgives. Et kald, der ikke svarede,
+        // kan være nået frem alligevel, så vaskeriet vælges forfra (api.unit = -1).
+        const again = (e) => { if (e.code !== 'NET') throw e; api.unit = -1; return once(); };
+        const mg = await once().catch(again).catch(again);
+        probeCache[key] = { mg, at: Date.now() };
+      } catch (e) {
+        if (e.code === 'GONE') probeCache[key] = { mg: { options: [] }, at: Date.now() }; // blev optaget
+        else if (['LOGIN', 'BADLOGIN', 'BLOCKED', 'THROTTLE'].includes(e.code)) { handleError(e); return 'stop'; }
+        else skip.add(key); // andre fejl: flisen viser "…" – Opdatér prøver igen
+      }
+    }
+    return '';
+  }
+  // Kaldt fra Opdatér lige efter vaskeriets kalender: kører kun, hvis man står på Status, og ingen anden runde kører.
+  async function statusForTerm(term, skip) {
+    if (statusRunning || S.tab !== 'status' || !passNow()) return '';
+    statusRunning = true;
+    try {
+      return await probeTerm(term, skip);
+    } finally {
+      statusLoading = '';
+      statusRunning = false;
+      render();
+    }
+  }
+  async function loadStatusMachines(skip = new Set()) { // skip: fejlede i denne omgang – prøv ikke igen før næste Opdatér
+    if (refreshing) return; // Opdatér slår selv maskinerne op pr. vaskeri og kalder bagefter igen
     if (statusRunning) { statusAgain = true; return; }
     statusAgain = false;
     if (S.tab !== 'status' || !passNow()) return;
     statusRunning = true;
-    const skip = new Set(); // fejlede i denne omgang – prøv ikke igen før næste Opdatér
     render();
     try {
-      // Ét vaskeri ad gangen (i din rækkefølge): hvert skift af vaskeri koster tre ekstra kald.
-      for (const term of ordered()) {
-        for (let r = nextProbe(term, skip); r && S.tab === 'status'; r = nextProbe(term, skip)) {
-          const key = statusKey(term, r.from);
-          statusLoading = term + '|' + r.from;
-          render();
-          const once = () => serial(() => (S.tab === 'status' ? statusMachinesFor(term, r.id) : Promise.reject(new VtError('LEFT', ''))));
-          try {
-            // vasketur.dk svarer ikke altid – prøv op til to gange til, før tidsrummet opgives. Et kald, der ikke svarede,
-            // kan være nået frem alligevel, så vaskeriet vælges forfra (api.unit = -1).
-            const again = (e) => { if (e.code !== 'NET') throw e; api.unit = -1; return once(); };
-            const mg = await once().catch(again).catch(again);
-            probeCache[key] = { mg, at: Date.now() };
-          } catch (e) {
-            if (e.code === 'GONE') probeCache[key] = { mg: { options: [] }, at: Date.now() }; // blev optaget
-            else if (['LOGIN', 'BADLOGIN', 'BLOCKED', 'THROTTLE'].includes(e.code)) { handleError(e); return; }
-            else skip.add(key); // andre fejl: flisen viser "…" – Opdatér prøver igen
-          }
-        }
+      // Ét vaskeri ad gangen: hvert skift af vaskeri koster tre ekstra kald. Start med det, serveren står på.
+      const terms = ordered();
+      const cur = terms.findIndex((t) => api.unit >= 0 && sameLaundry(api.units[api.unit] || '', t));
+      if (cur > 0) terms.unshift(...terms.splice(cur, 1));
+      for (const term of terms) {
+        if (refreshing) { statusAgain = true; break; } // Opdatér er startet og tager over
+        if (await probeTerm(term, skip) === 'stop') return;
       }
     } finally {
       statusLoading = '';
       statusRunning = false;
       render();
-      if (statusAgain) loadStatusMachines(); // Opdatér kan have slettet tidsrum, som denne runde allerede havde hentet
+      if (statusAgain && !refreshing) loadStatusMachines(); // Opdatér kan have slettet tidsrum, som denne runde allerede havde hentet
     }
   }
 
