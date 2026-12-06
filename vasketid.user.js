@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vasketid
 // @namespace    vasketid.nikolaj
-// @version      0.10.3
+// @version      0.10.4
 // @description  Mobilvenligt UI til vasketur.dk (Electrolux web booking): find tid i dine foretrukne vaskerier, book flere maskiner på én gang, se dagens ledige tider.
 // @match        https://web.vasketur.dk/DB0073/*
 // @grant        none
@@ -25,7 +25,7 @@
   const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, maj: 4, jun: 5, jul: 6, aug: 7, sep: 8, okt: 9, nov: 10, dec: 11 };
   const NEXT_BTN = 'ctl00$ContentPlaceHolder1$btCalendarNext';
   const HELP_URL = 'https://bettelej.github.io/vasketid/';
-  const VERSION = '0.10.3'; // skal matche @version øverst
+  const VERSION = '0.10.4'; // skal matche @version øverst
   const SCRIPT_URL = 'https://bettelej.github.io/vasketid/vasketid.user.js';
   // Vaskerierne i den rækkefølge de ligger ned ad bakken – bruges når der skal vises en neutral liste.
   const HILL_ORDER = ['Sokkelundsvej', 'Rytterbakken', 'Svendelodden', 'Mesterstien', 'Smedetoften'];
@@ -599,6 +599,15 @@
         if (mine) store.set('demoBookings', demoMine().filter((x) => x !== mine && !(x.u === mine.u && x.date === mine.date && x.pi === mine.pi && x.n === mine.n)));
         return any(0);
       }
+      case 'GetMachineGroups': {
+        const pi = DEMO_PASSES.findIndex(([f, t]) => toMin(f) <= nowMin() && nowMin() < toMin(t));
+        const mach = (label, run, mins) => `<Machine><MachineName>${label}</MachineName><Status>${run ? 'Started' : 'Done'}</Status><ReadyTime>${run ? `${String(new Date(Date.now() + mins * 60000).getHours()).padStart(2, '0')}:${String(new Date(Date.now() + mins * 60000).getMinutes()).padStart(2, '0')}` : '-'}</ReadyTime><StartTime>-</StartTime></Machine>`;
+        return demoUnits().map((name, ui) => {
+          const runs = (n) => pi >= 0 && demoHash(`${ui}${n}${pi}`) % 2 === 0;
+          return `<SelectionObjectsAndObjectStatus><Name>Bestil vask ${xmlEsc(name)}</Name>${[1, 2, 3, 4].map((n) => mach(`VASK ${n}`, runs(n), 20 + (demoHash(`${ui}${n}`) % 60))).join('')}</SelectionObjectsAndObjectStatus>`
+            + `<SelectionObjectsAndObjectStatus><Name>Bestil tørretumbler ${xmlEsc(name)}</Name>${[1, 2].map((n) => mach(`TØRRE ${n}`, runs(n + 4), 10 + (demoHash(`t${ui}${n}`) % 40))).join('')}</SelectionObjectsAndObjectStatus>`;
+        }).join('');
+      }
       default: return any(0);
     }
   }
@@ -892,6 +901,9 @@
     bookingsAt: store.get('bookingsAt', null),
     mineSel: [], // markerede maskiner på Mine (bookingnøgler)
     mineOpen: [], // udfoldede tider på Mine (gruppenøgler)
+    dryers: null, // {at, byTerm: {term: [{name, state, ready, start}]}} – tørretumbler-status fra GetMachineGroups
+    dryersBusy: false,
+    dryersError: '',
     loading: false,
     error: '',
     sheet: null,
@@ -1718,6 +1730,56 @@
       });
   }
 
+  // Tørretumbler-status: det eneste rigtige live-kald (GetMachineGroups). Det er flaky og langsomt,
+  // så det kører kun på knaptryk. Vaskemaskiner tages fra kalenderen – det er pålideligt og hurtigt.
+  async function loadDryers() {
+    if (S.dryersBusy || !apiReady()) return;
+    S.dryersBusy = true;
+    S.dryersError = '';
+    render();
+    try {
+      const res = await serial(() => apiRun(() => apiCall('GetMachineGroups', {}, 30000, 'loginGuid')));
+      const byTerm = {};
+      let L = null;
+      for (const sel of res.getElementsByTagNameNS(API_NS, 'SelectionObjectsAndObjectStatus')) {
+        const name = tx(sel, 'Name');
+        let m;
+        if ((m = /^Bestil vask\s*(.*)$/i.exec(name))) {
+          const term = S.terms.find((t) => sameLaundry(t, m[1])) || m[1];
+          L = { term };
+        } else if (L && /^Bestil (tørretumbler|tørring|tørreskab)/i.test(name)) {
+          const machines = [...sel.getElementsByTagNameNS(API_NS, 'Machine')].map((x) => ({
+            name: tx(x, 'MachineName').replace(/^TØRRE?\s*/i, 'Tør '),
+            status: tx(x, 'Status'),
+            ready: tx(x, 'ReadyTime'),
+            start: tx(x, 'StartTime'),
+          }));
+          byTerm[L.term] = machines;
+        }
+      }
+      S.dryers = { at: Date.now(), byTerm };
+    } catch (e) {
+      if (e.code === 'LOGIN' || e.code === 'BADLOGIN' || e.code === 'BLOCKED' || e.code === 'THROTTLE') { handleError(e); return; }
+      S.dryersError = 'Kunne ikke hente tørretumbler-status. Vasketur.dk svarede ikke – prøv igen om lidt.';
+    } finally {
+      S.dryersBusy = false;
+      render();
+    }
+  }
+
+  function dryerLine(m) {
+    const hm = (t) => /^\d{1,2}:\d{2}$/.test(t);
+    if (/start|run|busy/i.test(m.status)) {
+      const sub = hm(m.ready) ? `klar ca. ${m.ready}` : hm(m.start) ? `startet ${m.start}` : '';
+      return { cls: 'run', label: 'I brug', sub };
+    }
+    if (/done|idle|ready|free|finish/i.test(m.status)) {
+      return { cls: 'ok', label: 'Ledig', sub: hm(m.ready) ? `sidst brugt ${m.ready}` : '' };
+    }
+    if (/book|reserv/i.test(m.status)) return { cls: 'res', label: 'Reserveret', sub: '' };
+    return { cls: 'run', label: m.status || 'Ukendt', sub: '' };
+  }
+
   // Maskinerne pr. tidsrum hentes ét ad gangen, efter at kalenderen er hentet – og kun mens man står på Status.
   // Det igangværende tidsrum kan kun bestilles ved terminalen, så det slås ikke op. Deler cache med Book.
   const statusKey = (term, from) => `${term}|${dayTs(0)}|${from}`;
@@ -1766,7 +1828,7 @@
     }
     let html = `<button class="btn-primary status-btn" data-act="refresh" ${S.loading ? 'disabled' : ''}>${S.loading ? 'Henter…' : 'Opdatér'}</button>`;
     if (S.error) html += `<div class="alert">${esc(S.error)}</div>`;
-    if (S.bookingsAt) html += `<p class="muted small status-upd">Ud fra bookingkalenderen · opdateret ${esc(ago(S.bookingsAt))}. Tørretumblere kan ikke bookes og vises derfor ikke.</p>`;
+    if (S.bookingsAt) html += `<p class="muted small status-upd">Vaskemaskiner: ud fra bookingkalenderen · opdateret ${esc(ago(S.bookingsAt))}.</p>`;
     let any = false;
     for (const term of ordered()) {
       const rows = todayRows(term);
@@ -1775,7 +1837,22 @@
       const body = rows.length
         ? rows.map((r) => `<div class="srow ${r.cls}${r.now ? ' now' : ''}"><span class="s-time">${r.now ? '<b>Nu</b> ' : ''}${esc(shortTime(r.from))}–${esc(shortTime(r.to))}</span><span class="s-state">${esc(r.label)}${r.sub ? `<small>${esc(r.sub)}</small>` : ''}</span></div>`).join('')
         : '<p class="muted small">Ikke flere vasketider i dag.</p>';
-      html += `<section class="block card"><h2>${esc(term)}</h2>${body}</section>`;
+      let dryerHtml = '';
+      const dryers = S.dryers && S.dryers.byTerm[term];
+      if (dryers && dryers.length) {
+        dryerHtml = `<div class="dryer-h">Tørretumblere</div>` + dryers.map((m) => {
+          const v = dryerLine(m);
+          return `<div class="srow ${v.cls}"><span class="s-time">${esc(m.name)}</span><span class="s-state">${esc(v.label)}${v.sub ? `<small>${esc(v.sub)}</small>` : ''}</span></div>`;
+        }).join('');
+      }
+      html += `<section class="block card"><h2>${esc(term)}</h2>${body}${dryerHtml}</section>`;
+    }
+    if (any) {
+      html += `<div class="dryer-bar"><button class="btn-ghost small" data-act="dryers" ${S.dryersBusy ? 'disabled' : ''}>${S.dryersBusy ? 'Henter tørretumblere…' : S.dryers ? `Opdatér tørretumblere (${esc(ago(S.dryers.at))})` : 'Hent tørretumbler-status'}</button>`;
+      if (S.dryersError) html += `<div class="alert small">${esc(S.dryersError)}</div>`;
+      else if (S.dryersBusy) html += '<p class="muted small">Tager typisk 10–15 sek.</p>';
+      else if (!S.dryers) html += '<p class="muted small">Live maskinstatus – langsom og kan fejle.</p>';
+      html += '</div>';
     }
     if (!any) html += S.loading ? '<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>' : '<p class="muted small">Tryk Opdatér for at hente dagens vasketider.</p>';
     return html;
@@ -2083,6 +2160,7 @@
         break;
       case 'refresh':
         Object.keys(probeCache).forEach((k) => { if (k.includes(`|${dayTs(0)}|`)) delete probeCache[k]; }); // Opdatér = frisk
+        if (S.tab === 'status') { S.dryers = null; S.dryersError = ''; }
         refresh();
         break;
       case 'settings': S.sheet = { kind: 'settings' }; render(); break;
@@ -2119,6 +2197,7 @@
       case 'setup-done': finishSetup(); break;
       case 'forget': doForget(); break;
       case 'apiprobe': runApiProbe(); break;
+      case 'dryers': loadDryers(); break;
       case 'apiprobe-copy':
         try { navigator.clipboard.writeText(S.apiProbe || ''); S.toast = 'Kopieret'; render(); setTimeout(() => { S.toast = ''; render(); }, 1500); } catch { /* ignore */ }
         break;
@@ -2262,6 +2341,7 @@
   #vt-root .s-ok{width:32px;height:32px;border-radius:16px;background:var(--accent);color:var(--accent-fg);display:grid;place-items:center;font-weight:700;flex:none}
   #vt-root .skeleton{height:62px;border-radius:14px;background:linear-gradient(90deg,var(--line),var(--card),var(--line));background-size:200% 100%;animation:vtsk 1.2s ease-in-out infinite;margin-bottom:8px}
   @keyframes vtsk{from{background-position:100% 0}to{background-position:-100% 0}}
+  #vt-root .dryer-h{margin-top:12px;font-weight:600;font-size:14px;color:var(--muted)} #vt-root .dryer-bar{margin-top:12px}
   #vt-root .apiprobe{margin-top:12px;border-top:1px solid var(--line);padding-top:10px} #vt-root .apiprobe-out{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;font-family:ui-monospace,monospace;font-size:11px;white-space:pre-wrap;word-break:break-all;max-height:300px;overflow:auto;margin:8px 0}
   #vt-root .srow{display:flex;justify-content:space-between;align-items:center;gap:8px;border-radius:12px;padding:10px 12px;margin-top:6px;font-size:15px} #vt-root .srow.now{font-size:17px;padding:14px 12px} #vt-root .s-state{font-weight:600;text-align:right} #vt-root .s-state small{display:block;font-weight:400;font-size:12px;opacity:.85;margin-top:2px} #vt-root .srow.ok{background:var(--okbg);color:var(--ok)} #vt-root .srow.res{background:var(--resbg);color:var(--res)} #vt-root .srow.run{background:var(--runbg);color:var(--run)}
   #vt-root .status-btn{margin:4px 0 8px}
