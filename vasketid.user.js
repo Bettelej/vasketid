@@ -595,7 +595,12 @@
       }
       case 'SetBookPass': demo.date = String(prm.SystemDate).slice(0, 10); demo.pi = +prm.passindex || 0; return any(0);
       case 'GetBookMachineGroupTypes': return any([1, 2, 3, 4].some((n) => !demoTaken(u, demo.date, demo.pi, n)) ? 1 : 0, 'Vask');
-      case 'GetNextBookMachineGroups': return any(4, 'Vask1', 'Vask2', 'Vask3', 'Vask4');
+      case 'GetNextBookMachineGroups': { // som den rigtige server: ingen navne i det igangværende tidsrum
+        const [f, t] = DEMO_PASSES[demo.pi] || [];
+        const m = new Date().getHours() * 60 + new Date().getMinutes();
+        const cur = demo.date === isoDay(Date.now()) && f && toMin(f) <= m && m < toMin(t);
+        return cur ? any(-5) : any(4, 'Vask1', 'Vask2', 'Vask3', 'Vask4');
+      }
       case 'GetBookMachineGroupsFree': return any(4, ...[1, 2, 3, 4].map((n) => (demoTaken(u, demo.date, demo.pi, n) ? 0 : 1)));
       case 'GetBookMachineGroupsCountersLeft': return any(1, Math.max(0, 10 - demoMine().length));
       case 'SetBookMachineGroup': {
@@ -932,8 +937,9 @@
     mineSel: [], // markerede maskiner på Mine (bookingnøgler)
     mineOpen: [], // udfoldede tider på Mine (gruppenøgler)
     live: null, // {at, byTerm: {term: {wash: [...], dry: [...]}}} – live-status fra GetMachineGroups
-    liveTry: 0, // forsøg nr. (1–3), mens live-status hentes
     liveError: '',
+    nowFree: {}, // vaskeri -> {from, to, at, machines: [{name, free}]} | {error} – bookinger i det igangværende tidsrum
+    nowBusy: '', // vaskeriet, der hentes lige nu
     loading: false,
     error: '',
     sheet: null,
@@ -1028,7 +1034,6 @@
     S.loading = true;
     S.error = '';
     render();
-    if (S.tab === 'status') loadLive(); // springer foran i køen
     refreshing = (async () => {
       const t0 = Date.now();
       try {
@@ -1037,6 +1042,7 @@
           await loadCalendar(term, 0);
           const w1 = S.cal[term + '|1'];
           if (!w1 || w1.at < t0) await loadCalendar(term, 1); // API'et har allerede hentet uge 2
+          if (S.tab === 'status') await nowForTerm(term); // mens serveren står på vaskeriet – sparer et skift
         }
         timings.push({ label: 'opdatér alt', via: apiReady() ? 'api' : 'web', ms: Date.now() - t0 });
         S.bookingsAt = Date.now();
@@ -1048,6 +1054,7 @@
         refreshing = null;
         render();
       }
+      if (S.tab === 'status') { loadNow(); loadLive(); }
     })();
     return refreshing;
   }
@@ -1728,9 +1735,94 @@
   const passNow = () => passes().find(([f, t]) => toMin(f) <= nowMin() && nowMin() < toMin(t)) || null;
   const nextPass = () => passes().find(([f]) => toMin(f) > nowMin()) || passes()[0];
 
-  // Status = live-status fra GetMachineGroups: ét kald giver alle maskiner (vask og tørre) i alle vaskerier.
-  // Det tager typisk 10–15 s og fejler af og til, så det prøves op til tre gange.
-  const LIVE_MS = 60000; // nyere end dette hentes ikke igen af sig selv (fx når man skifter fane)
+  // Status: hvilke vaskemaskiner er ledige lige nu. Kilden er bookingerne i det igangværende tidsrum
+  // (GetBookMachineGroupsFree – ca. 20 ms pr. kald). Navnene mangler i det igangværende tidsrum, så de huskes fra et
+  // andet tidsrum (samme rækkefølge).
+  // Live-status (GetMachineGroups: i brug/klar ca., tørretumblere) er et tillæg: vasketur.dk's server fejler tit selv
+  // her (HTTP 500 efter ~10 s, målt 0 af 13 d. 6/12-2026), så det prøves én gang ved siden af køen og må ikke blokere.
+  const NOW_MS = 60000; // nyere end dette hentes ikke igen af sig selv (fx når man skifter fane)
+  const machineNames = store.get('machineNames', {}); // vaskeri -> ['Vask 1', ...]
+
+  // Kalendercellen for et tidsrum i dag ({date, pi, from, to}) – kun API-celler ("dato|passindex|fra").
+  function todayCell(term, pick) {
+    const c = S.cal[term + '|0'];
+    if (!c) return null;
+    const d = c.days.indexOf(dayTs(0));
+    if (d < 0) return null;
+    const cells = c.cells.filter((x) => x.d === d && x.from && x.to && String(x.id).split('|').length === 3)
+      .sort((x, y) => toMin(x.from) - toMin(y.from));
+    const cell = pick(cells);
+    if (!cell) return null;
+    const [date, pi] = String(cell.id).split('|');
+    return { date, pi: +pi, from: cell.from, to: cell.to };
+  }
+  const curCell = (term) => { const p = passNow(); return p ? todayCell(term, (cs) => cs.find((x) => toMin(x.from) === toMin(p[0]))) : null; };
+  const nextCell = (term) => todayCell(term, (cs) => cs.find((x) => toMin(x.from) > nowMin()));
+
+  // Ledig (true) / booket (false) pr. maskine i et tidsrum, og navnene, hvis serveren giver dem.
+  async function apiFreeAt(term, cell) {
+    await apiUnit(term);
+    if (code(await apiCall('SetBookPass', { SystemDate: xd(cell.date), passindex: xi(cell.pi) }))) throw new VtError('API', 'Kunne ikke vælge tidsrummet');
+    const types = list(await apiCall('GetBookMachineGroupTypes'));
+    if (!(+types[0] > 0)) return null; // ingen maskiner at vælge (fx forbi)
+    await apiCall('SetBookMachineGroupTypes', { typeindex: xi(0) });
+    const names = list(await apiCall('GetNextBookMachineGroups')); // [-5] i det igangværende tidsrum
+    const free = list(await apiCall('GetBookMachineGroupsFree')).slice(1); // 1 = ledig
+    return { names: +names[0] > 0 ? names.slice(1).map(fmtMachine) : null, free: free.map((v) => v === '1') };
+  }
+  async function apiNowFor(term, cur) {
+    const r = await apiFreeAt(term, cur);
+    let names = (r && r.names) || machineNames[term];
+    if (!names && r) { const nx = nextCell(term); const r2 = nx && await apiFreeAt(term, nx); names = r2 && r2.names; }
+    if (names && names.length) { machineNames[term] = names; store.set('machineNames', machineNames); }
+    const machines = r ? r.free.map((f, i) => ({ name: (names && names.length === r.free.length && names[i]) || `Vask ${i + 1}`, free: f })) : [];
+    return { from: cur.from, to: cur.to, at: Date.now(), machines };
+  }
+
+  // Ét vaskeri. 'stop' = login-fejl o.l. – stop hele runden.
+  async function nowForTerm(term, force = false) {
+    if (!apiReady() || !passNow()) return '';
+    const cur = curCell(term);
+    if (!cur) return '';
+    const hit = S.nowFree[term];
+    if (!force && hit && !hit.error && hit.from === cur.from && Date.now() - hit.at < NOW_MS) return '';
+    S.nowBusy = term;
+    render();
+    const once = () => serial(() => apiRun(() => apiNowFor(term, cur)));
+    try {
+      // Et kald, der ikke svarede, kan være nået frem alligevel, så vaskeriet vælges forfra (api.unit = -1).
+      S.nowFree[term] = await once().catch((e) => { if (e.code !== 'NET') throw e; api.unit = -1; return once(); });
+    } catch (e) {
+      if (['LOGIN', 'BADLOGIN', 'BLOCKED', 'THROTTLE'].includes(e.code)) { handleError(e); return 'stop'; }
+      S.nowFree[term] = { error: e.message || 'Kunne ikke hente maskinerne.' };
+    } finally {
+      S.nowBusy = '';
+      render();
+    }
+    return '';
+  }
+  let nowRun = null;
+  function loadNow(force = false) {
+    if (nowRun || refreshing) return nowRun || Promise.resolve(); // Opdatér henter selv pr. vaskeri
+    nowRun = (async () => {
+      try {
+        // Start med det vaskeri, serveren står på – hvert skift koster tre kald.
+        const terms = ordered();
+        const at = terms.findIndex((t) => api.unit >= 0 && api.units && sameLaundry(api.units[api.unit] || '', t));
+        if (at > 0) terms.unshift(...terms.splice(at, 1));
+        for (const term of terms) {
+          if (S.tab !== 'status') break;
+          if (await nowForTerm(term, force) === 'stop') break;
+        }
+      } finally {
+        nowRun = null;
+        render();
+      }
+    })();
+    return nowRun;
+  }
+
+  // Live-status: ét forsøg, uden om køen (afhænger ikke af valgt vaskeri), kun med en API-session.
   let liveRun = null;
   function parseLive(res) {
     const byTerm = {};
@@ -1742,8 +1834,7 @@
       }));
       let m;
       if ((m = /^Bestil vask\s*(.*)$/i.exec(name))) {
-        const term = S.terms.find((t) => sameLaundry(t, m[1])) || m[1];
-        cur = byTerm[term] = { wash: machines.map((x) => ({ ...x, name: fmtMachine(x.name.replace(/^VASK\s*/i, 'Vask ')) })), dry: [] };
+        cur = byTerm[m[1]] = { wash: machines.map((x) => ({ ...x, name: fmtMachine(x.name.replace(/^VASK\s*/i, 'Vask ')) })), dry: [] };
       } else if (cur && /^Bestil (tørretumbler|tørring|tørreskab)/i.test(name)) {
         // Tørretumblerne står lige efter vaskeriets "Bestil vask"-gruppe.
         cur.dry.push(...machines.map((x) => ({ ...x, name: x.name.replace(/^TØRRE?\s*/i, 'Tør ') })));
@@ -1751,40 +1842,23 @@
     }
     return byTerm;
   }
+  const liveFor = (term) => { if (!S.live) return null; const k = Object.keys(S.live.byTerm).find((x) => sameLaundry(x, term)); return k ? S.live.byTerm[k] : null; };
   function loadLive(force = false) {
-    if (liveRun) return liveRun;
-    if (!force && S.live && Date.now() - S.live.at < LIVE_MS) return Promise.resolve();
-    if (!apiReady()) { S.liveError = 'Live-status kræver, at du er logget ind i appen.'; render(); return Promise.resolve(); }
+    if (liveRun || !api.guid) return;
+    if (!force && (S.liveError || (S.live && Date.now() - S.live.at < NOW_MS))) return; // fejlede: prøv først igen ved Opdatér
     S.liveError = '';
     liveRun = (async () => {
       try {
-        // prio: springer foran kalender-kald i køen, så Status ikke venter på dem.
-        const call = () => serial(() => apiRun(() => apiCall('GetMachineGroups', {}, 30000, 'loginGuid')), true);
-        for (let i = 1; ; i++) {
-          S.liveTry = i;
-          render();
-          let why;
-          try {
-            const byTerm = parseLive(await call());
-            if (Object.keys(byTerm).length) { S.live = { at: Date.now(), byTerm }; break; }
-            why = new VtError('API', 'tomt svar');
-            diagLog({ k: 'api', op: 'GetMachineGroups', st: 'svar uden maskiner' });
-          } catch (e) {
-            if (!['NET', 'API'].includes(e.code)) throw e;
-            why = e;
-          }
-          if (i >= 3) throw why;
-        }
+        const byTerm = parseLive(await apiCall('GetMachineGroups', {}, 20000, 'loginGuid'));
+        if (Object.keys(byTerm).length) S.live = { at: Date.now(), byTerm };
+        else { S.liveError = 'tom'; diagLog({ k: 'api', op: 'GetMachineGroups', st: 'svar uden maskiner' }); }
       } catch (e) {
-        if (['LOGIN', 'BADLOGIN', 'BLOCKED', 'THROTTLE'].includes(e.code)) { handleError(e); return; }
-        S.liveError = 'Vasketur.dk svarede ikke på live-status (3 forsøg). Tryk Opdatér for at prøve igen.';
+        S.liveError = e.message || 'fejl';
       } finally {
         liveRun = null;
-        S.liveTry = 0;
         render();
       }
     })();
-    return liveRun;
   }
 
   function machineLine(m) {
@@ -1797,26 +1871,44 @@
     if (/book|reserv/i.test(m.status)) return { cls: 'res', label: 'Reserveret', sub: '', free: false };
     return { cls: 'run', label: m.status || 'Ukendt', sub: '', free: false };
   }
-  function liveGrid(title, machines) {
-    if (!machines || !machines.length) return '';
-    const lines = machines.map((m) => ({ m, v: machineLine(m) }));
-    const free = lines.filter((x) => x.v.free).length;
-    return `<div class="grp"><div class="grp-h">${title} <span class="muted">${free} af ${machines.length} ledige nu</span></div>
-      <div class="machines">${lines.map(({ m, v }) => `<div class="mach ${v.cls}"><div class="m-name">${esc(m.name)}</div><div class="m-state">${esc(v.label)}</div>${v.sub ? `<div class="m-sub">${esc(v.sub)}</div>` : ''}</div>`).join('')}</div></div>`;
-  }
-  // Det igangværende tidsrum fra kalenderen: kan der bestilles ved terminalen, eller er det din tid?
-  function nowNote(term) {
+  const tile = (name, v) => `<div class="mach ${v.cls}"><div class="m-name">${esc(name)}</div><div class="m-state">${esc(v.label)}</div>${v.sub ? `<div class="m-sub">${esc(v.sub)}</div>` : ''}</div>`;
+
+  function washNow(term) {
+    const n = S.nowFree[term];
     const cur = passNow();
-    const c = S.cal[term + '|0'];
-    if (!cur || !c) return '';
-    const d = c.days.indexOf(dayTs(0));
-    const cell = d >= 0 && c.cells.find((x) => x.d === d && x.from && toMin(x.from) === toMin(cur[0]));
-    if (!cell) return '';
-    const mine = bookingGroups().find((g) => g.day === dayTs(0) && g.term === term && g.from === cell.from);
-    const span2 = `${shortTime(cell.from)}–${shortTime(cell.to)}`;
-    const t = mine ? `Nu ${span2}: din tid (${mine.items.map((b) => b.cells[1]).join(', ')})`
-      : /^ledig/i.test(cell.state || '') || cell.bookable ? `Nu ${span2}: ikke fuldt booket – bestil ved terminalen` : `Nu ${span2}: fuldt booket`;
-    return `<p class="muted small nowline">${esc(t)}</p>`;
+    if (!n || n.error || !cur || toMin(n.from) !== toMin(cur[0])) {
+      let body;
+      if (S.nowBusy === term || ((nowRun || refreshing || S.loading) && !(n && n.error))) body = '<div class="skeleton grid-sk"></div>';
+      else if (n && n.error) body = `<p class="muted small">${esc(n.error)} Tryk Opdatér.</p>`;
+      else if (!apiReady()) body = '<p class="muted small">Log ind i appen for at se maskinerne.</p>';
+      else body = '<p class="muted small">Tryk Opdatér for at se maskinerne.</p>';
+      return `<div class="grp"><div class="grp-h">Vaskemaskiner</div>${body}</div>`;
+    }
+    if (!n.machines.length) return '<div class="grp"><div class="grp-h">Vaskemaskiner</div><p class="muted small">Ingen maskiner i dette tidsrum.</p></div>';
+    const own = bookingGroups().find((g) => g.day === dayTs(0) && g.term === term && toMin(g.from) === toMin(n.from));
+    const mine = own ? own.items.map((b) => machineNo(b.cells[1])) : [];
+    const live = liveFor(term);
+    const tiles = n.machines.map((m) => {
+      const no = machineNo(m.name);
+      const lm = live && live.wash.find((x) => machineNo(x.name) === no);
+      const lv = lm && machineLine(lm);
+      let v;
+      if (mine.includes(no)) v = { cls: 'res', label: 'Din tid', sub: '' };
+      else if (m.free) v = { cls: 'ok', label: 'Ledig', sub: '' };
+      else v = { cls: 'run', label: 'Booket', sub: '' };
+      if (lv && lv.cls === 'run' && lv.label === 'I brug') v.sub = lv.sub ? `i brug, ${lv.sub}` : 'i brug';
+      return tile(m.name, v);
+    });
+    const free = n.machines.filter((m) => m.free).length;
+    return `<div class="grp"><div class="grp-h">Vaskemaskiner <span class="muted">${free} af ${n.machines.length} ledige nu (${esc(shortTime(n.from))}–${esc(shortTime(n.to))})</span></div>
+      <div class="machines">${tiles.join('')}</div></div>`;
+  }
+  function dryNow(term) {
+    const l = liveFor(term);
+    if (!l || !l.dry.length) return '';
+    const lines = l.dry.map((m) => ({ m, v: machineLine(m) }));
+    return `<div class="grp"><div class="grp-h">Tørretumblere <span class="muted">${lines.filter((x) => x.v.free).length} af ${lines.length} ledige nu</span></div>
+      <div class="machines">${lines.map(({ m, v }) => tile(m.name, v)).join('')}</div></div>`;
   }
 
   function renderStatus() {
@@ -1824,20 +1916,15 @@
       const nx = nextPass()[0];
       return `<section class="block card closed-note"><h2>Uden for åbningstid</h2><p class="muted">Vaskerierne åbner ${toMin(nx) > nowMin() ? '' : 'i morgen '}kl. ${esc(shortTime(nx))}.</p></section>`;
     }
-    const busy = !!liveRun;
+    const busy = !!(nowRun || refreshing);
     let html = `<button class="btn-primary status-btn" data-act="refresh" ${busy ? 'disabled' : ''}>${busy ? 'Henter…' : 'Opdatér'}</button>`;
-    if (busy) html += `<p class="muted small status-upd">Henter live-status${S.liveTry > 1 ? ` (forsøg ${S.liveTry} af 3)` : ''} · tager typisk 10–15 sek.</p>`;
-    else if (S.live) html += `<p class="muted small status-upd">Live-status · hentet ${esc(ago(S.live.at))}.</p>`;
-    if (S.liveError) html += `<div class="alert">${esc(S.liveError)}</div>`;
-    for (const term of ordered()) {
-      const l = S.live && S.live.byTerm[Object.keys(S.live.byTerm).find((k) => sameLaundry(k, term))];
-      let body;
-      if (l && (l.wash.length || l.dry.length)) body = liveGrid('Vaskemaskiner', l.wash) + liveGrid('Tørretumblere', l.dry);
-      else if (busy) body = '<div class="skeleton grid-sk"></div>';
-      else body = `<p class="muted small">${S.live ? 'Vasketur.dk sendte ingen maskiner for dette vaskeri.' : 'Tryk Opdatér for at hente live-status.'}</p>`;
-      html += `<section class="block card"><h2>${esc(term)}</h2>${nowNote(term)}${body}</section>`;
-    }
+    const ats = ordered().map((t) => S.nowFree[t] && S.nowFree[t].at).filter(Boolean);
+    html += `<p class="muted small status-upd">Ledig = ikke booket i dette tidsrum – bestil ved terminalen.${ats.length ? ` Hentet ${esc(ago(Math.min(...ats)))}.` : ''}</p>`;
+    if (S.error) html += `<div class="alert">${esc(S.error)}</div>`;
+    for (const term of ordered()) html += `<section class="block card"><h2>${esc(term)}</h2>${washNow(term)}${dryNow(term)}</section>`;
     if (!ordered().length) html += '<p class="muted small">Vælg dine vaskerier under ⚙.</p>';
+    if (liveRun) html += '<p class="muted small">Prøver også at hente live-status (i brug / tørretumblere)…</p>';
+    else if (S.liveError) html += '<p class="muted small">Live-status (i brug / tørretumblere) svarer ikke hos vasketur.dk lige nu.</p>';
     return html;
   }
 
@@ -2169,10 +2256,10 @@
         store.set('tab3', S.tab);
         { const sc = root.querySelector('.scroll'); if (sc) sc.scrollTop = 0; }
         render();
-        if (S.tab === 'status') loadLive();
+        if (S.tab === 'status') { loadNow(); loadLive(); }
         break;
       case 'refresh':
-        if (S.tab === 'status') loadLive(true); // Status viser kun live-status – kalenderne hentes ikke igen her
+        if (S.tab === 'status') { loadNow(true); loadLive(true); } // Status henter kun det igangværende tidsrum
         else refresh();
         break;
       case 'settings': S.sheet = { kind: 'settings' }; render(); break;
@@ -2470,7 +2557,7 @@
 
   // Til test udefra (ingen effekt i normal brug).
   window.__vasketid = {
-    S, render: () => render(), refresh, slotsFor, bookingGroups, ordered, loadLive, timings,
+    S, render: () => render(), refresh, slotsFor, bookingGroups, ordered, loadNow, loadLive, timings,
     apiState: () => ({ ready: apiReady(), loggedIn: !!api.guid, broken: api.broken, off: api.off }),
     useWeb: (on) => { api.off = !!on; }, // test: tving websiderne for at måle før/efter
     diag: () => diagReport(), // fejlrapporten som tekst
