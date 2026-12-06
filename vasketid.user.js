@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vasketid
 // @namespace    vasketid.nikolaj
-// @version      0.10.0
+// @version      0.10.1
 // @description  Mobilvenligt UI til vasketur.dk (Electrolux web booking): find tid i dine foretrukne vaskerier, book flere maskiner på én gang, se dagens ledige tider.
 // @match        https://web.vasketur.dk/DB0073/*
 // @grant        none
@@ -25,7 +25,7 @@
   const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, maj: 4, jun: 5, jul: 6, aug: 7, sep: 8, okt: 9, nov: 10, dec: 11 };
   const NEXT_BTN = 'ctl00$ContentPlaceHolder1$btCalendarNext';
   const HELP_URL = 'https://bettelej.github.io/vasketid/';
-  const VERSION = '0.10.0'; // skal matche @version øverst
+  const VERSION = '0.10.1'; // skal matche @version øverst
   const SCRIPT_URL = 'https://bettelej.github.io/vasketid/vasketid.user.js';
   // Vaskerierne i den rækkefølge de ligger ned ad bakken – bruges når der skal vises en neutral liste.
   const HILL_ORDER = ['Sokkelundsvej', 'Rytterbakken', 'Svendelodden', 'Mesterstien', 'Smedetoften'];
@@ -1005,6 +1005,7 @@
         refreshing = null;
         render();
       }
+      loadStatusMachines();
     })();
     return refreshing;
   }
@@ -1700,10 +1701,62 @@
         const mine = own.find((g) => g.from === x.from);
         const now = toMin(x.from) <= nowMin();
         const free = /^ledig/i.test(x.state || '') || x.bookable;
-        const v = mine ? { cls: 'res', label: `Din tid · ${mine.items.length} maskine${mine.items.length === 1 ? '' : 'r'}` }
+        let v = mine ? { cls: 'res', label: `Din tid · ${mine.items.length} maskine${mine.items.length === 1 ? '' : 'r'}` }
           : free ? { cls: 'ok', label: 'Ledig' } : { cls: 'run', label: 'Optaget' };
-        return { from: x.from, to: x.to, now, ...v };
+        let sub = '';
+        if (now) sub = free ? 'bestil ved terminalen' : '';
+        else if (free) {
+          const hit = probeCache[statusKey(term, x.from)];
+          if (hit) {
+            const ok = hit.mg.options.filter((o) => !o.disabled);
+            const all = hit.mg.options.length;
+            if (!mine) v = ok.length ? { cls: 'ok', label: `${ok.length} af ${all} ledige` } : { cls: 'run', label: 'Optaget' };
+            sub = ok.map((o) => o.label).join(', ');
+          } else if (S.tab === 'status' && (statusLoading === term + '|' + x.from || statusQueue.has(term + '|' + x.from))) sub = 'henter maskiner…';
+        }
+        return { from: x.from, to: x.to, now, sub, ...v };
       });
+  }
+
+  // Maskinerne pr. tidsrum hentes ét ad gangen, efter at kalenderen er hentet – og kun mens man står på Status.
+  // Det igangværende tidsrum kan kun bestilles ved terminalen, så det slås ikke op. Deler cache med Book.
+  const statusKey = (term, from) => `${term}|${dayTs(0)}|${from}`;
+  let statusLoading = '';
+  const statusQueue = new Set();
+  async function loadStatusMachines() {
+    if (statusLoading || S.tab !== 'status' || !passNow()) return;
+    const jobs = [];
+    for (const term of ordered()) {
+      const c = S.cal[term + '|0'];
+      const d = c ? c.days.indexOf(dayTs(0)) : -1;
+      if (d < 0) continue;
+      for (const x of c.cells.filter((y) => y.d === d && y.from && y.bookable && toMin(y.from) > nowMin())) {
+        const hit = probeCache[statusKey(term, x.from)];
+        if (!hit || Date.now() - hit.at > PROBE_MS) jobs.push({ term, cell: x });
+      }
+    }
+    jobs.forEach((j) => statusQueue.add(j.term + '|' + j.cell.from));
+    render();
+    try {
+      for (const j of jobs) {
+        if (S.tab !== 'status') break;
+        statusLoading = j.term + '|' + j.cell.from;
+        render();
+        try {
+          const mg = await serial(() => (S.tab === 'status' ? machinesFor(j.term, 0, j.cell.id) : Promise.reject(new VtError('LEFT', ''))));
+          probeCache[statusKey(j.term, j.cell.from)] = { mg, at: Date.now() };
+        } catch (e) {
+          if (e.code === 'GONE') probeCache[statusKey(j.term, j.cell.from)] = { mg: { options: [] }, at: Date.now() }; // blev optaget
+          else if (['LOGIN', 'BADLOGIN', 'BLOCKED', 'THROTTLE'].includes(e.code)) { handleError(e); break; }
+          // andre fejl: rækken viser bare "Ledig" uden maskiner
+        }
+        statusQueue.delete(statusLoading);
+      }
+    } finally {
+      statusLoading = '';
+      statusQueue.clear();
+      render();
+    }
   }
 
   function renderStatus() {
@@ -1713,14 +1766,14 @@
     }
     let html = `<button class="btn-primary status-btn" data-act="refresh" ${S.loading ? 'disabled' : ''}>${S.loading ? 'Henter…' : 'Opdatér'}</button>`;
     if (S.error) html += `<div class="alert">${esc(S.error)}</div>`;
-    if (S.bookingsAt) html += `<p class="muted small status-upd">Ud fra bookingkalenderen · opdateret ${esc(ago(S.bookingsAt))}. Det igangværende tidsrum bestilles ved terminalen.</p>`;
+    if (S.bookingsAt) html += `<p class="muted small status-upd">Ud fra bookingkalenderen · opdateret ${esc(ago(S.bookingsAt))}. Tørretumblere kan ikke bookes og vises derfor ikke.</p>`;
     let any = false;
     for (const term of ordered()) {
       const rows = todayRows(term);
       if (!rows) continue;
       any = true;
       const body = rows.length
-        ? rows.map((r) => `<div class="srow ${r.cls}${r.now ? ' now' : ''}"><span class="s-time">${r.now ? '<b>Nu</b> ' : ''}${esc(shortTime(r.from))}–${esc(shortTime(r.to))}</span><span class="s-state">${esc(r.label)}</span></div>`).join('')
+        ? rows.map((r) => `<div class="srow ${r.cls}${r.now ? ' now' : ''}"><span class="s-time">${r.now ? '<b>Nu</b> ' : ''}${esc(shortTime(r.from))}–${esc(shortTime(r.to))}</span><span class="s-state">${esc(r.label)}${r.sub ? `<small>${esc(r.sub)}</small>` : ''}</span></div>`).join('')
         : '<p class="muted small">Ikke flere vasketider i dag.</p>';
       html += `<section class="block card"><h2>${esc(term)}</h2>${body}</section>`;
     }
@@ -2025,8 +2078,10 @@
         store.set('tab3', S.tab);
         { const sc = root.querySelector('.scroll'); if (sc) sc.scrollTop = 0; }
         render();
+        if (S.tab === 'status' && !S.loading) loadStatusMachines();
         break;
       case 'refresh':
+        Object.keys(probeCache).forEach((k) => { if (k.includes(`|${dayTs(0)}|`)) delete probeCache[k]; }); // Opdatér = frisk
         refresh();
         break;
       case 'settings': S.sheet = { kind: 'settings' }; render(); break;
@@ -2154,7 +2209,7 @@
   #vt-root .s-ok{width:32px;height:32px;border-radius:16px;background:var(--accent);color:var(--accent-fg);display:grid;place-items:center;font-weight:700;flex:none}
   #vt-root .skeleton{height:62px;border-radius:14px;background:linear-gradient(90deg,var(--line),var(--card),var(--line));background-size:200% 100%;animation:vtsk 1.2s ease-in-out infinite;margin-bottom:8px}
   @keyframes vtsk{from{background-position:100% 0}to{background-position:-100% 0}}
-  #vt-root .srow{display:flex;justify-content:space-between;align-items:center;gap:8px;border-radius:12px;padding:10px 12px;margin-top:6px;font-size:15px} #vt-root .srow.now{font-size:17px;padding:14px 12px} #vt-root .s-state{font-weight:600;text-align:right} #vt-root .srow.ok{background:var(--okbg);color:var(--ok)} #vt-root .srow.res{background:var(--resbg);color:var(--res)} #vt-root .srow.run{background:var(--runbg);color:var(--run)}
+  #vt-root .srow{display:flex;justify-content:space-between;align-items:center;gap:8px;border-radius:12px;padding:10px 12px;margin-top:6px;font-size:15px} #vt-root .srow.now{font-size:17px;padding:14px 12px} #vt-root .s-state{font-weight:600;text-align:right} #vt-root .s-state small{display:block;font-weight:400;font-size:12px;opacity:.85;margin-top:2px} #vt-root .srow.ok{background:var(--okbg);color:var(--ok)} #vt-root .srow.res{background:var(--resbg);color:var(--res)} #vt-root .srow.run{background:var(--runbg);color:var(--run)}
   #vt-root .status-btn{margin:4px 0 8px}
   #vt-root .note{display:flex;gap:10px;align-items:center;background:var(--soft);color:var(--accent);border-radius:12px;padding:12px;margin-bottom:12px;font-size:14px}
   #vt-root .alert{background:var(--errbg);color:var(--err);border-radius:12px;padding:12px;margin:10px 0;font-size:14px;display:flex;align-items:center;gap:10px;justify-content:space-between}
