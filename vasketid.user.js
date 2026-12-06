@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vasketid
 // @namespace    vasketid.nikolaj
-// @version      0.12.1
+// @version      0.12.2
 // @description  Mobilvenligt UI til vasketur.dk (Electrolux web booking): find tid i dine foretrukne vaskerier, book flere maskiner på én gang, se dagens ledige tider.
 // @match        https://web.vasketur.dk/DB0073/*
 // @grant        none
@@ -25,7 +25,7 @@
   const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, maj: 4, jun: 5, jul: 6, aug: 7, sep: 8, okt: 9, nov: 10, dec: 11 };
   const NEXT_BTN = 'ctl00$ContentPlaceHolder1$btCalendarNext';
   const HELP_URL = 'https://bettelej.github.io/vasketid/';
-  const VERSION = '0.12.1'; // skal matche @version øverst
+  const VERSION = '0.12.2'; // skal matche @version øverst
   const SCRIPT_URL = 'https://bettelej.github.io/vasketid/vasketid.user.js';
   // Vaskerierne i den rækkefølge de ligger ned ad bakken – bruges når der skal vises en neutral liste.
   const HILL_ORDER = ['Sokkelundsvej', 'Rytterbakken', 'Svendelodden', 'Mesterstien', 'Smedetoften'];
@@ -1039,10 +1039,12 @@
       try {
         await loadTerms();
         for (const term of ordered()) {
+          // På Status: maskinerne først (ud fra den gemte kalender), så kalenderen – samme vaskeri, intet ekstra skift.
+          if (S.tab === 'status') await nowForTerm(term);
           await loadCalendar(term, 0);
           const w1 = S.cal[term + '|1'];
           if (!w1 || w1.at < t0) await loadCalendar(term, 1); // API'et har allerede hentet uge 2
-          if (S.tab === 'status') await nowForTerm(term); // mens serveren står på vaskeriet – sparer et skift
+          if (S.tab === 'status') await nowForTerm(term); // hvis den gemte kalender ikke kendte i dag
         }
         timings.push({ label: 'opdatér alt', via: apiReady() ? 'api' : 'web', ms: Date.now() - t0 });
         S.bookingsAt = Date.now();
@@ -1745,10 +1747,10 @@
 
   // Kalendercellen for et tidsrum i dag ({date, pi, from, to}) – kun API-celler ("dato|passindex|fra").
   function todayCell(term, pick) {
-    const c = S.cal[term + '|0'];
+    // Den gemte kalender kan være fra en tidligere dag – i dag kan så ligge i dens uge 2.
+    const c = [S.cal[term + '|0'], S.cal[term + '|1']].find((x) => x && x.days.includes(dayTs(0)));
     if (!c) return null;
     const d = c.days.indexOf(dayTs(0));
-    if (d < 0) return null;
     const cells = c.cells.filter((x) => x.d === d && x.from && x.to && String(x.id).split('|').length === 3)
       .sort((x, y) => toMin(x.from) - toMin(y.from));
     const cell = pick(cells);
@@ -1848,18 +1850,27 @@
     return byTerm;
   }
   const liveFor = (term) => { if (!S.live) return null; const k = Object.keys(S.live.byTerm).find((x) => sameLaundry(x, term)); return k ? S.live.byTerm[k] : null; };
+  // Målt på telefonen 6/12: mens GetMachineGroups hænger (~10 s, ender ofte i HTTP 500), hænger andre kald i samme
+  // API-session også (500 / timeout). Derfor køres det i køen, efter at maskinerne er hentet – aldrig samtidig.
+  // Fejler det, prøves det ikke igen af sig selv i 5 min (Opdatér: 2 min).
+  let liveFailAt = 0;
   function loadLive(force = false) {
     if (liveRun || !api.guid) return;
-    if (!force && (S.liveError || (S.live && Date.now() - S.live.at < NOW_MS))) return; // fejlede: prøv først igen ved Opdatér
+    if (Date.now() - liveFailAt < (force ? 2 : 5) * 60000) return;
+    if (!force && S.live && Date.now() - S.live.at < NOW_MS) return;
     S.liveError = '';
     liveRun = (async () => {
       try {
-        const byTerm = parseLive(await apiCall('GetMachineGroups', {}, 20000, 'loginGuid'));
+        await (nowRun || refreshing || Promise.resolve()).catch(() => {});
+        const res = await serial(() => (S.tab === 'status' && api.guid
+          ? apiCall('GetMachineGroups', {}, 12000, 'loginGuid') : Promise.reject(new VtError('LEFT', ''))));
+        const byTerm = parseLive(res);
         if (Object.keys(byTerm).length) S.live = { at: Date.now(), byTerm };
         else { S.liveError = 'tom'; diagLog({ k: 'api', op: 'GetMachineGroups', st: 'svar uden maskiner' }); }
       } catch (e) {
-        S.liveError = e.message || 'fejl';
+        if (e.code !== 'LEFT') { S.liveError = e.message || 'fejl'; liveFailAt = Date.now(); }
       } finally {
+        if (S.liveError === 'tom') liveFailAt = Date.now();
         liveRun = null;
         render();
       }
