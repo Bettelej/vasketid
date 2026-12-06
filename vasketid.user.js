@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vasketid
 // @namespace    vasketid.nikolaj
-// @version      0.10.6
+// @version      0.10.7
 // @description  Mobilvenligt UI til vasketur.dk (Electrolux web booking): find tid i dine foretrukne vaskerier, book flere maskiner på én gang, se dagens ledige tider.
 // @match        https://web.vasketur.dk/DB0073/*
 // @grant        none
@@ -25,7 +25,7 @@
   const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, maj: 4, jun: 5, jul: 6, aug: 7, sep: 8, okt: 9, nov: 10, dec: 11 };
   const NEXT_BTN = 'ctl00$ContentPlaceHolder1$btCalendarNext';
   const HELP_URL = 'https://bettelej.github.io/vasketid/';
-  const VERSION = '0.10.6'; // skal matche @version øverst
+  const VERSION = '0.10.7'; // skal matche @version øverst
   const SCRIPT_URL = 'https://bettelej.github.io/vasketid/vasketid.user.js';
   // Vaskerierne i den rækkefølge de ligger ned ad bakken – bruges når der skal vises en neutral liste.
   const HILL_ORDER = ['Sokkelundsvej', 'Rytterbakken', 'Svendelodden', 'Mesterstien', 'Smedetoften'];
@@ -2018,7 +2018,6 @@
     h += `<div class="sh-foot"><a class="btn-link small" href="${HELP_URL}" target="_blank" rel="noopener">Hjælp og vejledning</a><button class="btn-link small" data-act="original">Åbn den gamle side</button>`;
     if (savedCreds()) h += '<button class="btn-link small" data-act="forget">Glem mit login på denne telefon</button>';
     h += '</div>';
-    h += `<div class="apiprobe"><button class="btn-ghost small" data-act="apiprobe">Prøv uprøvede API-kald</button>${S.apiProbe ? `<pre class="apiprobe-out">${esc(S.apiProbe)}</pre><button class="btn-link small" data-act="apiprobe-copy">Kopiér svar</button>` : ''}</div>`;
     return h;
   }
 
@@ -2236,63 +2235,11 @@
       case 'pick': pickSetup(el.dataset.term); break;
       case 'setup-done': finishSetup(); break;
       case 'forget': doForget(); break;
-      case 'apiprobe': runApiProbe(); break;
       case 'dryers': loadDryers(); break;
-      case 'apiprobe-copy':
-        try { navigator.clipboard.writeText(S.apiProbe || ''); S.toast = 'Kopieret'; render(); setTimeout(() => { S.toast = ''; render(); }, 1500); } catch { /* ignore */ }
-        break;
       case 'original':
         session.set('off', '1');
         location.href = BASE + 'Booking/TerminalSelector.aspx';
         break;
-    }
-  }
-
-  // Testknap: prøver variationer af GetMachineGroups for at se, om noget filtrerer eller er hurtigere.
-  async function runApiProbe() {
-    if (S.apiProbeBusy) return;
-    S.apiProbeBusy = true;
-    S.apiProbe = 'Henter…';
-    render();
-    const out = [];
-    const summary = (el, label) => {
-      if (!el) return '(tomt)';
-      const sels = el.getElementsByTagNameNS(API_NS, 'SelectionObjectsAndObjectStatus');
-      const names = [...sels].map((s) => (s.getElementsByTagNameNS(API_NS, 'Name')[0] || {}).textContent || '?').map((n) => n.replace(/^Bestil (vask|tørretumbler) /i, ''));
-      return `${sels.length} grupper: ${names.join(', ').slice(0, 200)}`;
-    };
-    const run = async (label, fn) => {
-      const t0 = Date.now();
-      try {
-        const res = await serial(() => apiRun(fn));
-        out.push(`${label} · ${Date.now() - t0} ms · ${summary(res, label)}`);
-      } catch (e) {
-        out.push(`${label} · FEJL · ${e.code || ''} ${e.message || e}`);
-      }
-      render();
-    };
-    try {
-      if (!apiReady()) { S.apiProbe = 'Du er ikke logget ind.'; return; }
-      // 0: baseline
-      await run('A baseline', () => apiCall('GetMachineGroups', {}, 30000, 'loginGuid'));
-      // 1: extra parameter guesses (ASP.NET ignorerer ukendte normalt)
-      await run('B +unitindex=0', () => soap('GetMachineGroups', { loginGuid: xs(api.guid), unitindex: xi(0) }, 30000));
-      await run('C +unitIndex=0', () => soap('GetMachineGroups', { loginGuid: xs(api.guid), unitIndex: xi(0) }, 30000));
-      await run('D +index=0', () => soap('GetMachineGroups', { loginGuid: xs(api.guid), index: xi(0) }, 30000));
-      await run('E +selectionindex=0', () => soap('GetMachineGroups', { loginGuid: xs(api.guid), selectionindex: xi(0) }, 30000));
-      await run('F +type=3', () => soap('GetMachineGroups', { loginGuid: xs(api.guid), type: xi(3) }, 30000));
-      await run('G +FkConNr=1', () => soap('GetMachineGroups', { loginGuid: xs(api.guid), FkConNr: xi(1) }, 30000));
-      // 2: efter ConnectToUnit(0) – måske scoper det til ét vaskeri
-      try {
-        await serial(() => apiRun(() => apiCall('ConnectToUnit', { unitindex: xl(0) })));
-        await run('H efter ConnectToUnit(0)', () => apiCall('GetMachineGroups', {}, 30000, 'loginGuid'));
-        await serial(() => apiRun(() => apiCall('ConnectToUnit', { unitindex: xl(1) })));
-        await run('I efter ConnectToUnit(1)', () => apiCall('GetMachineGroups', {}, 30000, 'loginGuid'));
-      } catch (e) { out.push('ConnectToUnit fejlede: ' + (e.message || e)); }
-      S.apiProbe = out.join('\n');
-    } finally {
-      S.apiProbeBusy = false;
-      render();
     }
   }
 
@@ -2382,7 +2329,6 @@
   #vt-root .skeleton{height:62px;border-radius:14px;background:linear-gradient(90deg,var(--line),var(--card),var(--line));background-size:200% 100%;animation:vtsk 1.2s ease-in-out infinite;margin-bottom:8px}
   @keyframes vtsk{from{background-position:100% 0}to{background-position:-100% 0}}
   #vt-root .dryer-bar{margin-top:12px}
-  #vt-root .apiprobe{margin-top:12px;border-top:1px solid var(--line);padding-top:10px} #vt-root .apiprobe-out{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;font-family:ui-monospace,monospace;font-size:11px;white-space:pre-wrap;word-break:break-all;max-height:300px;overflow:auto;margin:8px 0}
   #vt-root .grp{margin-top:10px} #vt-root .grp-h{font-weight:600;font-size:14px;margin-bottom:6px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 8px} #vt-root .grp-h span{white-space:nowrap;font-weight:400}
   #vt-root .machines{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:6px}
   #vt-root .mach{border-radius:12px;padding:10px;text-align:center}
