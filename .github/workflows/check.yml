@@ -1,0 +1,40 @@
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Syntax check vasketid.user.js
+        run: node --check vasketid.user.js
+
+      - name: vasketid.meta.js matches the header of vasketid.user.js
+        run: |
+          sed -n '1,/^\/\/ ==\/UserScript==/p' vasketid.user.js > /tmp/expected.meta.js
+          if ! diff -u /tmp/expected.meta.js vasketid.meta.js; then
+            echo "::error file=vasketid.meta.js::Out of sync with the header in vasketid.user.js. Run: git config core.hooksPath .githooks, then commit again (or copy the header block by hand)."
+            exit 1
+          fi
+
+      - name: VERSION constant matches @version
+        run: |
+          header=$(sed -n 's|^// @version[[:space:]]*||p' vasketid.user.js | head -n1)
+          const=$(sed -n "s|^[[:space:]]*const VERSION = '\([^']*\)'.*|\1|p" vasketid.user.js | head -n1)
+          echo "@version: $header, VERSION: $const"
+          if [ -z "$header" ] || [ "$header" != "$const" ]; then
+            echo "::error file=vasketid.user.js::@version ($header) and const VERSION ($const) differ."
+            exit 1
+          fi
