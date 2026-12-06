@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vasketid
 // @namespace    vasketid.nikolaj
-// @version      0.12.2
+// @version      0.12.3
 // @description  Mobilvenligt UI til vasketur.dk (Electrolux web booking): find tid i dine foretrukne vaskerier, book flere maskiner på én gang, se dagens ledige tider.
 // @match        https://web.vasketur.dk/DB0073/*
 // @grant        none
@@ -25,7 +25,7 @@
   const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, maj: 4, jun: 5, jul: 6, aug: 7, sep: 8, okt: 9, nov: 10, dec: 11 };
   const NEXT_BTN = 'ctl00$ContentPlaceHolder1$btCalendarNext';
   const HELP_URL = 'https://bettelej.github.io/vasketid/';
-  const VERSION = '0.12.2'; // skal matche @version øverst
+  const VERSION = '0.12.3'; // skal matche @version øverst
   const SCRIPT_URL = 'https://bettelej.github.io/vasketid/vasketid.user.js';
   // Vaskerierne i den rækkefølge de ligger ned ad bakken – bruges når der skal vises en neutral liste.
   const HILL_ORDER = ['Sokkelundsvej', 'Rytterbakken', 'Svendelodden', 'Mesterstien', 'Smedetoften'];
@@ -1038,9 +1038,13 @@
       const t0 = Date.now();
       try {
         await loadTerms();
+        // På Status: først maskinerne i alle vaskerier (ud fra den gemte kalender), så live-status, og til sidst
+        // kalenderne til Book/Mine. Målt 6/12: kalenderen koster ~1 s pr. vaskeri – det skal Status ikke vente på.
+        if (S.tab === 'status') {
+          for (const term of ordered()) if (await nowForTerm(term) === 'stop') break;
+          loadLive();
+        }
         for (const term of ordered()) {
-          // På Status: maskinerne først (ud fra den gemte kalender), så kalenderen – samme vaskeri, intet ekstra skift.
-          if (S.tab === 'status') await nowForTerm(term);
           await loadCalendar(term, 0);
           const w1 = S.cal[term + '|1'];
           if (!w1 || w1.at < t0) await loadCalendar(term, 1); // API'et har allerede hentet uge 2
@@ -1861,9 +1865,10 @@
     S.liveError = '';
     liveRun = (async () => {
       try {
-        await (nowRun || refreshing || Promise.resolve()).catch(() => {});
+        await (nowRun || Promise.resolve()).catch(() => {});
+        // prio: foran kalender-kald, men efter det kald, der kører nu.
         const res = await serial(() => (S.tab === 'status' && api.guid
-          ? apiCall('GetMachineGroups', {}, 12000, 'loginGuid') : Promise.reject(new VtError('LEFT', ''))));
+          ? apiCall('GetMachineGroups', {}, 12000, 'loginGuid') : Promise.reject(new VtError('LEFT', ''))), true);
         const byTerm = parseLive(res);
         if (Object.keys(byTerm).length) S.live = { at: Date.now(), byTerm };
         else { S.liveError = 'tom'; diagLog({ k: 'api', op: 'GetMachineGroups', st: 'svar uden maskiner' }); }
