@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vasketid
 // @namespace    vasketid.nikolaj
-// @version      0.10.9
+// @version      0.10.10
 // @description  Mobilvenligt UI til vasketur.dk (Electrolux web booking): find tid i dine foretrukne vaskerier, book flere maskiner på én gang, se dagens ledige tider.
 // @match        https://web.vasketur.dk/DB0073/*
 // @grant        none
@@ -25,7 +25,7 @@
   const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, maj: 4, jun: 5, jul: 6, aug: 7, sep: 8, okt: 9, nov: 10, dec: 11 };
   const NEXT_BTN = 'ctl00$ContentPlaceHolder1$btCalendarNext';
   const HELP_URL = 'https://bettelej.github.io/vasketid/';
-  const VERSION = '0.10.9'; // skal matche @version øverst
+  const VERSION = '0.10.10'; // skal matche @version øverst
   const SCRIPT_URL = 'https://bettelej.github.io/vasketid/vasketid.user.js';
   // Vaskerierne i den rækkefølge de ligger ned ad bakken – bruges når der skal vises en neutral liste.
   const HILL_ORDER = ['Sokkelundsvej', 'Rytterbakken', 'Svendelodden', 'Mesterstien', 'Smedetoften'];
@@ -629,6 +629,8 @@
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeout);
     const t0 = Date.now();
+    // GetMachineGroups (tørretumblere) tager normalt 10–15 s og har sin egen besked – det må ikke tænde "langsom".
+    const live = op === 'GetMachineGroups';
     let r;
     try {
       r = DEMO ? await demoFetch(op, params, ctrl.signal) : await fetch(API_URL, {
@@ -636,15 +638,15 @@
         headers: { 'Content-Type': 'text/xml; charset=utf-8', SOAPAction: `"${API_NS}/${op}"` },
       });
       // Går et kald hurtigt, forsvinder beskeden om langsomhed igen.
-      if (Date.now() - t0 > 4000) markSlow();
-      else slowUntil = 0;
+      if (Date.now() - t0 > (live ? 25000 : 4000)) markSlow();
+      else if (!live) slowUntil = 0;
     } catch (e) {
-      markSlow();
+      if (!live) markSlow();
       throw new VtError('NET', e.name === 'AbortError' ? 'vasketur.dk svarer ikke lige nu. Prøv igen.' : 'Ingen forbindelse til vasketur.dk. Tjek dit net.');
     } finally {
       clearTimeout(timer);
     }
-    if (!r.ok) { markSlow(); throw new VtError('NET', 'vasketur.dk svarer ikke lige nu. Prøv igen om lidt.'); } // midlertidigt – skift ikke til websiden
+    if (!r.ok) { if (!live) markSlow(); throw new VtError('NET', 'vasketur.dk svarer ikke lige nu. Prøv igen om lidt.'); } // midlertidigt – skift ikke til websiden
     const doc = new DOMParser().parseFromString(await r.text(), 'text/xml');
     const res = doc.getElementsByTagNameNS(API_NS, op + 'Result')[0];
     if (!res) throw new VtError('API', `Uventet svar fra API (${op})`);
