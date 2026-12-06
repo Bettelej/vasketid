@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vasketid
 // @namespace    vasketid.nikolaj
-// @version      0.10.2
+// @version      0.10.3
 // @description  Mobilvenligt UI til vasketur.dk (Electrolux web booking): find tid i dine foretrukne vaskerier, book flere maskiner på én gang, se dagens ledige tider.
 // @match        https://web.vasketur.dk/DB0073/*
 // @grant        none
@@ -25,7 +25,7 @@
   const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, maj: 4, jun: 5, jul: 6, aug: 7, sep: 8, okt: 9, nov: 10, dec: 11 };
   const NEXT_BTN = 'ctl00$ContentPlaceHolder1$btCalendarNext';
   const HELP_URL = 'https://bettelej.github.io/vasketid/';
-  const VERSION = '0.10.2'; // skal matche @version øverst
+  const VERSION = '0.10.3'; // skal matche @version øverst
   const SCRIPT_URL = 'https://bettelej.github.io/vasketid/vasketid.user.js';
   // Vaskerierne i den rækkefølge de ligger ned ad bakken – bruges når der skal vises en neutral liste.
   const HILL_ORDER = ['Sokkelundsvej', 'Rytterbakken', 'Svendelodden', 'Mesterstien', 'Smedetoften'];
@@ -2129,33 +2129,48 @@
     }
   }
 
-  // Testknap: prøver API-kald, vi ikke har afprøvet, og viser de rå svar.
+  // Testknap: prøver variationer af GetMachineGroups for at se, om noget filtrerer eller er hurtigere.
   async function runApiProbe() {
     if (S.apiProbeBusy) return;
     S.apiProbeBusy = true;
     S.apiProbe = 'Henter…';
     render();
     const out = [];
-    const serialize = (el) => el ? new XMLSerializer().serializeToString(el).replace(/ xmlns[^=]*="[^"]*"/g, '').slice(0, 800) : '(tomt)';
-    const tryOp = async (op, guidName) => {
+    const summary = (el, label) => {
+      if (!el) return '(tomt)';
+      const sels = el.getElementsByTagNameNS(API_NS, 'SelectionObjectsAndObjectStatus');
+      const names = [...sels].map((s) => (s.getElementsByTagNameNS(API_NS, 'Name')[0] || {}).textContent || '?').map((n) => n.replace(/^Bestil (vask|tørretumbler) /i, ''));
+      return `${sels.length} grupper: ${names.join(', ').slice(0, 200)}`;
+    };
+    const run = async (label, fn) => {
       const t0 = Date.now();
       try {
-        const res = await serial(() => apiRun(() => apiCall(op, {}, 15000, guidName || 'loginguid')));
-        out.push(`=== ${op} (${Date.now() - t0} ms) ===\n${serialize(res)}`);
+        const res = await serial(() => apiRun(fn));
+        out.push(`${label} · ${Date.now() - t0} ms · ${summary(res, label)}`);
       } catch (e) {
-        out.push(`=== ${op} === FEJL: ${e.code || ''} ${e.message || e}`);
+        out.push(`${label} · FEJL · ${e.code || ''} ${e.message || e}`);
       }
       render();
     };
     try {
       if (!apiReady()) { S.apiProbe = 'Du er ikke logget ind.'; return; }
-      await tryOp('ApiVersion', 'loginguid');
-      await tryOp('GetInformetricUrl', 'loginguid');
-      await tryOp('GetShowBooked', 'loginguid');
-      await tryOp('GetAllTerminalMessageLite', 'loginguid');
-      await tryOp('GetCardgroupNameBookMachineGroupsFree', 'loginguid');
-      await tryOp('GetMachineGroups', 'loginGuid');
-      S.apiProbe = out.join('\n\n');
+      // 0: baseline
+      await run('A baseline', () => apiCall('GetMachineGroups', {}, 30000, 'loginGuid'));
+      // 1: extra parameter guesses (ASP.NET ignorerer ukendte normalt)
+      await run('B +unitindex=0', () => soap('GetMachineGroups', { loginGuid: xs(api.guid), unitindex: xi(0) }, 30000));
+      await run('C +unitIndex=0', () => soap('GetMachineGroups', { loginGuid: xs(api.guid), unitIndex: xi(0) }, 30000));
+      await run('D +index=0', () => soap('GetMachineGroups', { loginGuid: xs(api.guid), index: xi(0) }, 30000));
+      await run('E +selectionindex=0', () => soap('GetMachineGroups', { loginGuid: xs(api.guid), selectionindex: xi(0) }, 30000));
+      await run('F +type=3', () => soap('GetMachineGroups', { loginGuid: xs(api.guid), type: xi(3) }, 30000));
+      await run('G +FkConNr=1', () => soap('GetMachineGroups', { loginGuid: xs(api.guid), FkConNr: xi(1) }, 30000));
+      // 2: efter ConnectToUnit(0) – måske scoper det til ét vaskeri
+      try {
+        await serial(() => apiRun(() => apiCall('ConnectToUnit', { unitindex: xl(0) })));
+        await run('H efter ConnectToUnit(0)', () => apiCall('GetMachineGroups', {}, 30000, 'loginGuid'));
+        await serial(() => apiRun(() => apiCall('ConnectToUnit', { unitindex: xl(1) })));
+        await run('I efter ConnectToUnit(1)', () => apiCall('GetMachineGroups', {}, 30000, 'loginGuid'));
+      } catch (e) { out.push('ConnectToUnit fejlede: ' + (e.message || e)); }
+      S.apiProbe = out.join('\n');
     } finally {
       S.apiProbeBusy = false;
       render();
