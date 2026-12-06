@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vasketid
 // @namespace    vasketid.nikolaj
-// @version      0.12.0
+// @version      0.12.1
 // @description  Mobilvenligt UI til vasketur.dk (Electrolux web booking): find tid i dine foretrukne vaskerier, book flere maskiner på én gang, se dagens ledige tider.
 // @match        https://web.vasketur.dk/DB0073/*
 // @grant        none
@@ -25,7 +25,7 @@
   const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, maj: 4, jun: 5, jul: 6, aug: 7, sep: 8, okt: 9, nov: 10, dec: 11 };
   const NEXT_BTN = 'ctl00$ContentPlaceHolder1$btCalendarNext';
   const HELP_URL = 'https://bettelej.github.io/vasketid/';
-  const VERSION = '0.12.0'; // skal matche @version øverst
+  const VERSION = '0.12.1'; // skal matche @version øverst
   const SCRIPT_URL = 'https://bettelej.github.io/vasketid/vasketid.user.js';
   // Vaskerierne i den rækkefølge de ligger ned ad bakken – bruges når der skal vises en neutral liste.
   const HILL_ORDER = ['Sokkelundsvej', 'Rytterbakken', 'Svendelodden', 'Mesterstien', 'Smedetoften'];
@@ -1771,12 +1771,17 @@
     return { names: +names[0] > 0 ? names.slice(1).map(fmtMachine) : null, free: free.map((v) => v === '1') };
   }
   async function apiNowFor(term, cur) {
+    // r = null: ingen maskintyper at vælge = alle maskiner er booket. GetBookMachineGroupsFree må så ikke bruges –
+    // den giver en forældet liste fra det forrige vaskeri.
     const r = await apiFreeAt(term, cur);
     let names = (r && r.names) || machineNames[term];
-    if (!names && r) { const nx = nextCell(term); const r2 = nx && await apiFreeAt(term, nx); names = r2 && r2.names; }
+    if (!names) { const nx = nextCell(term); const r2 = nx && await apiFreeAt(term, nx); names = r2 && r2.names; }
     if (names && names.length) { machineNames[term] = names; store.set('machineNames', machineNames); }
-    const machines = r ? r.free.map((f, i) => ({ name: (names && names.length === r.free.length && names[i]) || `Vask ${i + 1}`, free: f })) : [];
-    return { from: cur.from, to: cur.to, at: Date.now(), machines };
+    const n = r ? r.free.length : names ? names.length : 0;
+    const machines = Array.from({ length: n }, (_, i) => ({
+      name: (names && names.length === n && names[i]) || `Vask ${i + 1}`, free: r ? r.free[i] : false,
+    }));
+    return { from: cur.from, to: cur.to, at: Date.now(), machines, full: !r };
   }
 
   // Ét vaskeri. 'stop' = login-fejl o.l. – stop hele runden.
@@ -1884,11 +1889,12 @@
       else body = '<p class="muted small">Tryk Opdatér for at se maskinerne.</p>';
       return `<div class="grp"><div class="grp-h">Vaskemaskiner</div>${body}</div>`;
     }
-    if (!n.machines.length) return '<div class="grp"><div class="grp-h">Vaskemaskiner</div><p class="muted small">Ingen maskiner i dette tidsrum.</p></div>';
+    const live = liveFor(term);
+    const list = n.machines.length ? n.machines : n.full && live ? live.wash.map((x) => ({ name: x.name, free: false })) : [];
+    if (!list.length) return `<div class="grp"><div class="grp-h">Vaskemaskiner</div><p class="muted small">${n.full ? 'Alle maskiner er booket i dette tidsrum.' : 'Ingen maskiner i dette tidsrum.'}</p></div>`;
     const own = bookingGroups().find((g) => g.day === dayTs(0) && g.term === term && toMin(g.from) === toMin(n.from));
     const mine = own ? own.items.map((b) => machineNo(b.cells[1])) : [];
-    const live = liveFor(term);
-    const tiles = n.machines.map((m) => {
+    const tiles = list.map((m) => {
       const no = machineNo(m.name);
       const lm = live && live.wash.find((x) => machineNo(x.name) === no);
       const lv = lm && machineLine(lm);
@@ -1899,8 +1905,8 @@
       if (lv && lv.cls === 'run' && lv.label === 'I brug') v.sub = lv.sub ? `i brug, ${lv.sub}` : 'i brug';
       return tile(m.name, v);
     });
-    const free = n.machines.filter((m) => m.free).length;
-    return `<div class="grp"><div class="grp-h">Vaskemaskiner <span class="muted">${free} af ${n.machines.length} ledige nu (${esc(shortTime(n.from))}–${esc(shortTime(n.to))})</span></div>
+    const free = list.filter((m) => m.free).length;
+    return `<div class="grp"><div class="grp-h">Vaskemaskiner <span class="muted">${free} af ${list.length} ledige nu (${esc(shortTime(n.from))}–${esc(shortTime(n.to))})</span></div>
       <div class="machines">${tiles.join('')}</div></div>`;
   }
   function dryNow(term) {
