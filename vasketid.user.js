@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vasketid
 // @namespace    vasketid.nikolaj
-// @version      0.10.4
+// @version      0.10.5
 // @description  Mobilvenligt UI til vasketur.dk (Electrolux web booking): find tid i dine foretrukne vaskerier, book flere maskiner på én gang, se dagens ledige tider.
 // @match        https://web.vasketur.dk/DB0073/*
 // @grant        none
@@ -25,7 +25,7 @@
   const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, maj: 4, jun: 5, jul: 6, aug: 7, sep: 8, okt: 9, nov: 10, dec: 11 };
   const NEXT_BTN = 'ctl00$ContentPlaceHolder1$btCalendarNext';
   const HELP_URL = 'https://bettelej.github.io/vasketid/';
-  const VERSION = '0.10.4'; // skal matche @version øverst
+  const VERSION = '0.10.5'; // skal matche @version øverst
   const SCRIPT_URL = 'https://bettelej.github.io/vasketid/vasketid.user.js';
   // Vaskerierne i den rækkefølge de ligger ned ad bakken – bruges når der skal vises en neutral liste.
   const HILL_ORDER = ['Sokkelundsvej', 'Rytterbakken', 'Svendelodden', 'Mesterstien', 'Smedetoften'];
@@ -1821,6 +1821,57 @@
     }
   }
 
+  // Vaskemaskiner som fliser: pr. maskine vises, hvornår den næste gang er ledig i dag.
+  // Data kommer fra probeCache, som Status-fanen fylder op én tidsrum ad gangen.
+  function washGrid(term, rows) {
+    const cur = rows.find((r) => r.now);
+    const future = rows.filter((r) => !r.now);
+    // Første tidsrum, hvor vi kender maskinerne, giver listen af maskiner for vaskeriet.
+    const known = future.map((r) => ({ r, hit: probeCache[statusKey(term, r.from)] })).find((x) => x.hit);
+    const curNote = cur ? (cur.cls === 'res' ? `Nu ${shortTime(cur.from)}–${shortTime(cur.to)}: din tid`
+      : cur.cls === 'ok' ? `Nu ${shortTime(cur.from)}–${shortTime(cur.to)}: ledig – bestil ved terminalen`
+      : `Nu ${shortTime(cur.from)}–${shortTime(cur.to)}: optaget`) : '';
+    if (!known) {
+      const loading = S.tab === 'status' && statusLoading.startsWith(term + '|');
+      const body = loading ? '<div class="skeleton grid-sk"></div>' : future.length ? '<p class="muted small">Henter…</p>' : '<p class="muted small">Ikke flere vasketider i dag.</p>';
+      return `${curNote ? `<p class="muted small nowline">${esc(curNote)}</p>` : ''}<div class="grp"><div class="grp-h">Vaskemaskiner</div>${body}</div>`;
+    }
+    const names = known.hit.mg.options.map((o) => o.label);
+    // Pr. maskine: find første tidsrum i rækken, hvor den er ledig.
+    const tiles = names.map((name) => {
+      const no = machineNo(name);
+      let freeFrom = null;
+      let bookedTil = null;
+      for (const r of future) {
+        const hit = probeCache[statusKey(term, r.from)];
+        if (!hit) continue;
+        const opt = hit.mg.options.find((o) => machineNo(o.label) === no);
+        if (!opt) continue;
+        if (!opt.disabled) { freeFrom = r.from; break; }
+        else bookedTil = r.to;
+      }
+      if (freeFrom) return { name, cls: 'ok', label: 'Ledig', sub: `fra kl. ${shortTime(freeFrom)}` };
+      if (bookedTil) return { name, cls: 'res', label: 'Booket', sub: `til kl. ${shortTime(bookedTil)}` };
+      return { name, cls: 'run', label: 'Booket', sub: 'resten af dagen' };
+    });
+    const free = tiles.filter((t) => t.cls === 'ok').length;
+    const next = known.r.from;
+    return `${curNote ? `<p class="muted small nowline">${esc(curNote)}</p>` : ''}<div class="grp"><div class="grp-h">Vaskemaskiner <span class="muted">${free} af ${names.length} ledige fra kl. ${esc(shortTime(next))}</span></div>
+      <div class="machines">${tiles.map((t) => `<div class="mach ${t.cls}"><div class="m-name">${esc(t.name)}</div><div class="m-state">${esc(t.label)}</div><div class="m-sub">${esc(t.sub)}</div></div>`).join('')}</div></div>`;
+  }
+
+  function dryerGrid(term) {
+    const dryers = S.dryers && S.dryers.byTerm[term];
+    if (!dryers || !dryers.length) return '';
+    const free = dryers.filter((m) => /done|idle|ready|free|finish/i.test(m.status)).length;
+    const tiles = dryers.map((m) => {
+      const v = dryerLine(m);
+      return `<div class="mach ${v.cls}"><div class="m-name">${esc(m.name)}</div><div class="m-state">${esc(v.label)}</div>${v.sub ? `<div class="m-sub">${esc(v.sub)}</div>` : ''}</div>`;
+    }).join('');
+    return `<div class="grp"><div class="grp-h">Tørretumblere <span class="muted">${free} af ${dryers.length} ledige nu</span></div>
+      <div class="machines">${tiles}</div></div>`;
+  }
+
   function renderStatus() {
     if (!passNow()) {
       const nx = nextPass()[0];
@@ -1828,30 +1879,19 @@
     }
     let html = `<button class="btn-primary status-btn" data-act="refresh" ${S.loading ? 'disabled' : ''}>${S.loading ? 'Henter…' : 'Opdatér'}</button>`;
     if (S.error) html += `<div class="alert">${esc(S.error)}</div>`;
-    if (S.bookingsAt) html += `<p class="muted small status-upd">Vaskemaskiner: ud fra bookingkalenderen · opdateret ${esc(ago(S.bookingsAt))}.</p>`;
+    if (S.bookingsAt) html += `<p class="muted small status-upd">Vaskemaskiner: fra bookingkalenderen · opdateret ${esc(ago(S.bookingsAt))}.</p>`;
     let any = false;
     for (const term of ordered()) {
       const rows = todayRows(term);
       if (!rows) continue;
       any = true;
-      const body = rows.length
-        ? rows.map((r) => `<div class="srow ${r.cls}${r.now ? ' now' : ''}"><span class="s-time">${r.now ? '<b>Nu</b> ' : ''}${esc(shortTime(r.from))}–${esc(shortTime(r.to))}</span><span class="s-state">${esc(r.label)}${r.sub ? `<small>${esc(r.sub)}</small>` : ''}</span></div>`).join('')
-        : '<p class="muted small">Ikke flere vasketider i dag.</p>';
-      let dryerHtml = '';
-      const dryers = S.dryers && S.dryers.byTerm[term];
-      if (dryers && dryers.length) {
-        dryerHtml = `<div class="dryer-h">Tørretumblere</div>` + dryers.map((m) => {
-          const v = dryerLine(m);
-          return `<div class="srow ${v.cls}"><span class="s-time">${esc(m.name)}</span><span class="s-state">${esc(v.label)}${v.sub ? `<small>${esc(v.sub)}</small>` : ''}</span></div>`;
-        }).join('');
-      }
-      html += `<section class="block card"><h2>${esc(term)}</h2>${body}${dryerHtml}</section>`;
+      html += `<section class="block card"><h2>${esc(term)}</h2>${washGrid(term, rows)}${dryerGrid(term)}</section>`;
     }
     if (any) {
-      html += `<div class="dryer-bar"><button class="btn-ghost small" data-act="dryers" ${S.dryersBusy ? 'disabled' : ''}>${S.dryersBusy ? 'Henter tørretumblere…' : S.dryers ? `Opdatér tørretumblere (${esc(ago(S.dryers.at))})` : 'Hent tørretumbler-status'}</button>`;
+      html += `<div class="dryer-bar"><button class="btn-ghost small" data-act="dryers" ${S.dryersBusy ? 'disabled' : ''}>${S.dryersBusy ? 'Henter tørretumbler-status…' : S.dryers ? `Opdatér tørretumblere (${esc(ago(S.dryers.at))})` : 'Hent tørretumbler-status'}</button>`;
       if (S.dryersError) html += `<div class="alert small">${esc(S.dryersError)}</div>`;
       else if (S.dryersBusy) html += '<p class="muted small">Tager typisk 10–15 sek.</p>';
-      else if (!S.dryers) html += '<p class="muted small">Live maskinstatus – langsom og kan fejle.</p>';
+      else if (!S.dryers) html += '<p class="muted small">Live status – langsom og kan fejle.</p>';
       html += '</div>';
     }
     if (!any) html += S.loading ? '<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>' : '<p class="muted small">Tryk Opdatér for at hente dagens vasketider.</p>';
@@ -2341,9 +2381,14 @@
   #vt-root .s-ok{width:32px;height:32px;border-radius:16px;background:var(--accent);color:var(--accent-fg);display:grid;place-items:center;font-weight:700;flex:none}
   #vt-root .skeleton{height:62px;border-radius:14px;background:linear-gradient(90deg,var(--line),var(--card),var(--line));background-size:200% 100%;animation:vtsk 1.2s ease-in-out infinite;margin-bottom:8px}
   @keyframes vtsk{from{background-position:100% 0}to{background-position:-100% 0}}
-  #vt-root .dryer-h{margin-top:12px;font-weight:600;font-size:14px;color:var(--muted)} #vt-root .dryer-bar{margin-top:12px}
+  #vt-root .dryer-bar{margin-top:12px}
   #vt-root .apiprobe{margin-top:12px;border-top:1px solid var(--line);padding-top:10px} #vt-root .apiprobe-out{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;font-family:ui-monospace,monospace;font-size:11px;white-space:pre-wrap;word-break:break-all;max-height:300px;overflow:auto;margin:8px 0}
-  #vt-root .srow{display:flex;justify-content:space-between;align-items:center;gap:8px;border-radius:12px;padding:10px 12px;margin-top:6px;font-size:15px} #vt-root .srow.now{font-size:17px;padding:14px 12px} #vt-root .s-state{font-weight:600;text-align:right} #vt-root .s-state small{display:block;font-weight:400;font-size:12px;opacity:.85;margin-top:2px} #vt-root .srow.ok{background:var(--okbg);color:var(--ok)} #vt-root .srow.res{background:var(--resbg);color:var(--res)} #vt-root .srow.run{background:var(--runbg);color:var(--run)}
+  #vt-root .grp{margin-top:10px} #vt-root .grp-h{font-weight:600;font-size:14px;margin-bottom:6px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 8px} #vt-root .grp-h span{white-space:nowrap;font-weight:400}
+  #vt-root .machines{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:6px}
+  #vt-root .mach{border-radius:12px;padding:10px;text-align:center}
+  #vt-root .m-name{font-weight:700;font-size:15px} #vt-root .m-state{font-size:13px;font-weight:600} #vt-root .m-sub{font-size:12px;opacity:.85;margin-top:2px}
+  #vt-root .mach.ok{background:var(--okbg);color:var(--ok)} #vt-root .mach.res{background:var(--resbg);color:var(--res)} #vt-root .mach.run{background:var(--runbg);color:var(--run)}
+  #vt-root .nowline{margin:4px 0 8px} #vt-root .grid-sk{height:80px;margin-top:4px}
   #vt-root .status-btn{margin:4px 0 8px}
   #vt-root .note{display:flex;gap:10px;align-items:center;background:var(--soft);color:var(--accent);border-radius:12px;padding:12px;margin-bottom:12px;font-size:14px}
   #vt-root .alert{background:var(--errbg);color:var(--err);border-radius:12px;padding:12px;margin:10px 0;font-size:14px;display:flex;align-items:center;gap:10px;justify-content:space-between}
