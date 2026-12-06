@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vasketid
 // @namespace    vasketid.nikolaj
-// @version      0.10.1
+// @version      0.10.2
 // @description  Mobilvenligt UI til vasketur.dk (Electrolux web booking): find tid i dine foretrukne vaskerier, book flere maskiner på én gang, se dagens ledige tider.
 // @match        https://web.vasketur.dk/DB0073/*
 // @grant        none
@@ -25,7 +25,7 @@
   const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, maj: 4, jun: 5, jul: 6, aug: 7, sep: 8, okt: 9, nov: 10, dec: 11 };
   const NEXT_BTN = 'ctl00$ContentPlaceHolder1$btCalendarNext';
   const HELP_URL = 'https://bettelej.github.io/vasketid/';
-  const VERSION = '0.10.1'; // skal matche @version øverst
+  const VERSION = '0.10.2'; // skal matche @version øverst
   const SCRIPT_URL = 'https://bettelej.github.io/vasketid/vasketid.user.js';
   // Vaskerierne i den rækkefølge de ligger ned ad bakken – bruges når der skal vises en neutral liste.
   const HILL_ORDER = ['Sokkelundsvej', 'Rytterbakken', 'Svendelodden', 'Mesterstien', 'Smedetoften'];
@@ -1901,6 +1901,7 @@
     h += `<div class="sh-foot"><a class="btn-link small" href="${HELP_URL}" target="_blank" rel="noopener">Hjælp og vejledning</a><button class="btn-link small" data-act="original">Åbn den gamle side</button>`;
     if (savedCreds()) h += '<button class="btn-link small" data-act="forget">Glem mit login på denne telefon</button>';
     h += '</div>';
+    h += `<div class="apiprobe"><button class="btn-ghost small" data-act="apiprobe">Prøv uprøvede API-kald</button>${S.apiProbe ? `<pre class="apiprobe-out">${esc(S.apiProbe)}</pre><button class="btn-link small" data-act="apiprobe-copy">Kopiér svar</button>` : ''}</div>`;
     return h;
   }
 
@@ -2117,10 +2118,47 @@
       case 'pick': pickSetup(el.dataset.term); break;
       case 'setup-done': finishSetup(); break;
       case 'forget': doForget(); break;
+      case 'apiprobe': runApiProbe(); break;
+      case 'apiprobe-copy':
+        try { navigator.clipboard.writeText(S.apiProbe || ''); S.toast = 'Kopieret'; render(); setTimeout(() => { S.toast = ''; render(); }, 1500); } catch { /* ignore */ }
+        break;
       case 'original':
         session.set('off', '1');
         location.href = BASE + 'Booking/TerminalSelector.aspx';
         break;
+    }
+  }
+
+  // Testknap: prøver API-kald, vi ikke har afprøvet, og viser de rå svar.
+  async function runApiProbe() {
+    if (S.apiProbeBusy) return;
+    S.apiProbeBusy = true;
+    S.apiProbe = 'Henter…';
+    render();
+    const out = [];
+    const serialize = (el) => el ? new XMLSerializer().serializeToString(el).replace(/ xmlns[^=]*="[^"]*"/g, '').slice(0, 800) : '(tomt)';
+    const tryOp = async (op, guidName) => {
+      const t0 = Date.now();
+      try {
+        const res = await serial(() => apiRun(() => apiCall(op, {}, 15000, guidName || 'loginguid')));
+        out.push(`=== ${op} (${Date.now() - t0} ms) ===\n${serialize(res)}`);
+      } catch (e) {
+        out.push(`=== ${op} === FEJL: ${e.code || ''} ${e.message || e}`);
+      }
+      render();
+    };
+    try {
+      if (!apiReady()) { S.apiProbe = 'Du er ikke logget ind.'; return; }
+      await tryOp('ApiVersion', 'loginguid');
+      await tryOp('GetInformetricUrl', 'loginguid');
+      await tryOp('GetShowBooked', 'loginguid');
+      await tryOp('GetAllTerminalMessageLite', 'loginguid');
+      await tryOp('GetCardgroupNameBookMachineGroupsFree', 'loginguid');
+      await tryOp('GetMachineGroups', 'loginGuid');
+      S.apiProbe = out.join('\n\n');
+    } finally {
+      S.apiProbeBusy = false;
+      render();
     }
   }
 
@@ -2209,6 +2247,7 @@
   #vt-root .s-ok{width:32px;height:32px;border-radius:16px;background:var(--accent);color:var(--accent-fg);display:grid;place-items:center;font-weight:700;flex:none}
   #vt-root .skeleton{height:62px;border-radius:14px;background:linear-gradient(90deg,var(--line),var(--card),var(--line));background-size:200% 100%;animation:vtsk 1.2s ease-in-out infinite;margin-bottom:8px}
   @keyframes vtsk{from{background-position:100% 0}to{background-position:-100% 0}}
+  #vt-root .apiprobe{margin-top:12px;border-top:1px solid var(--line);padding-top:10px} #vt-root .apiprobe-out{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;font-family:ui-monospace,monospace;font-size:11px;white-space:pre-wrap;word-break:break-all;max-height:300px;overflow:auto;margin:8px 0}
   #vt-root .srow{display:flex;justify-content:space-between;align-items:center;gap:8px;border-radius:12px;padding:10px 12px;margin-top:6px;font-size:15px} #vt-root .srow.now{font-size:17px;padding:14px 12px} #vt-root .s-state{font-weight:600;text-align:right} #vt-root .s-state small{display:block;font-weight:400;font-size:12px;opacity:.85;margin-top:2px} #vt-root .srow.ok{background:var(--okbg);color:var(--ok)} #vt-root .srow.res{background:var(--resbg);color:var(--res)} #vt-root .srow.run{background:var(--runbg);color:var(--run)}
   #vt-root .status-btn{margin:4px 0 8px}
   #vt-root .note{display:flex;gap:10px;align-items:center;background:var(--soft);color:var(--accent);border-radius:12px;padding:12px;margin-bottom:12px;font-size:14px}
