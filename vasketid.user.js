@@ -2085,7 +2085,8 @@
   async function copyDiag() {
     const txt = diagReport();
     let ok = false;
-    try { await navigator.clipboard.writeText(txt); ok = true; } catch { /* prøv den gamle måde */ }
+    // writeText kan hænge (fx uden fokus) – giv op efter 1,5 s og brug den gamle måde.
+    try { ok = await Promise.race([navigator.clipboard.writeText(txt).then(() => true), sleep(1500).then(() => false)]); } catch { /* prøv den gamle måde */ }
     if (!ok) {
       const ta = document.createElement('textarea');
       ta.value = txt;
