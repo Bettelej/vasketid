@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vasketid
 // @namespace    vasketid.nikolaj
-// @version      0.10.10
+// @version      0.11.0
 // @description  Mobilvenligt UI til vasketur.dk (Electrolux web booking): find tid i dine foretrukne vaskerier, book flere maskiner på én gang, se dagens ledige tider.
 // @match        https://web.vasketur.dk/DB0073/*
 // @grant        none
@@ -25,7 +25,7 @@
   const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, maj: 4, jun: 5, jul: 6, aug: 7, sep: 8, okt: 9, nov: 10, dec: 11 };
   const NEXT_BTN = 'ctl00$ContentPlaceHolder1$btCalendarNext';
   const HELP_URL = 'https://bettelej.github.io/vasketid/';
-  const VERSION = '0.10.10'; // skal matche @version øverst
+  const VERSION = '0.11.0'; // skal matche @version øverst
   const SCRIPT_URL = 'https://bettelej.github.io/vasketid/vasketid.user.js';
   // Vaskerierne i den rækkefølge de ligger ned ad bakken – bruges når der skal vises en neutral liste.
   const HILL_ORDER = ['Sokkelundsvej', 'Rytterbakken', 'Svendelodden', 'Mesterstien', 'Smedetoften'];
@@ -113,9 +113,24 @@
       .slice(0, 300);
   }
 
+  // Fejllog: de seneste kald til vasketur.dk med tid og udfald. Gemmes på telefonen, så den
+  // overlever en genindlæsning, og kan kopieres under ⚙ ("Kopiér fejlrapport") og deles.
+  const DIAG_MAX = 300;
+  const diag = store.get('diag', []);
+  let diagSave = null;
+  function diagLog(e) {
+    diag.push({ t: Date.now(), ...e });
+    if (diag.length > DIAG_MAX) diag.splice(0, diag.length - DIAG_MAX);
+    clearTimeout(diagSave);
+    diagSave = setTimeout(() => store.set('diag', diag), 500);
+  }
+  const errText = (e) => (e && e.name === 'AbortError' ? 'timeout' : `fejl: ${(e && e.message) || e}`.slice(0, 120));
+  window.addEventListener('error', (e) => diagLog({ k: 'js', st: String(e.message).slice(0, 160), op: `${(e.filename || '').split('/').pop()}:${e.lineno}` }));
+  window.addEventListener('unhandledrejection', (e) => diagLog({ k: 'js', st: `promise: ${String((e.reason && e.reason.message) || e.reason).slice(0, 160)}` }));
+
   // Er vasketur.dk langsom, viser appen en besked i 3 min, så man ikke trykker igen og igen.
   let slowUntil = 0;
-  const markSlow = () => { slowUntil = Date.now() + 3 * 60000; };
+  const markSlow = () => { if (!isSlow()) diagLog({ k: 'slow' }); slowUntil = Date.now() + 3 * 60000; };
   const isSlow = () => Date.now() < slowUntil;
   async function request(url, opts = {}, allowLogin = false) {
     if (DEMO) throw new VtError('NET', 'Testtilstand bruger ikke vasketur.dk.');
@@ -125,9 +140,14 @@
     const ctrl = new AbortController();
     const { timeout = 12000, ...fetchOpts } = opts;
     const timer = setTimeout(() => ctrl.abort(), timeout);
+    const t0 = Date.now();
+    const target = /(?:^|&)__EVENTTARGET=([^&]*)/.exec(typeof fetchOpts.body === 'string' ? fetchOpts.body : '');
+    const dop = `${fetchOpts.method || 'GET'} ${new URL(url, location.href).pathname.split('/').pop()}${target && target[1] ? ` ${decodeURIComponent(target[1]).split('$').pop()}` : ''}`;
     try {
       r = await fetch(url, { credentials: 'same-origin', ...fetchOpts, signal: ctrl.signal });
+      diagLog({ k: 'web', op: dop, ms: Date.now() - t0, st: r.status + (r.redirected ? ` → ${new URL(r.url).pathname.split('/').pop()}` : '') });
     } catch (e) {
+      diagLog({ k: 'web', op: dop, ms: Date.now() - t0, st: errText(e) });
       throw new VtError('NET', e.name === 'AbortError' ? 'vasketur.dk svarer ikke lige nu. Prøv igen.' : 'Ingen forbindelse til vasketur.dk. Tjek dit net.');
     } finally {
       clearTimeout(timer);
@@ -637,10 +657,12 @@
         method: 'POST', credentials: 'same-origin', body: env, signal: ctrl.signal,
         headers: { 'Content-Type': 'text/xml; charset=utf-8', SOAPAction: `"${API_NS}/${op}"` },
       });
+      diagLog({ k: 'api', op, ms: Date.now() - t0, st: r.status });
       // Går et kald hurtigt, forsvinder beskeden om langsomhed igen.
       if (Date.now() - t0 > (live ? 25000 : 4000)) markSlow();
       else if (!live) slowUntil = 0;
     } catch (e) {
+      diagLog({ k: 'api', op, ms: Date.now() - t0, st: errText(e) });
       if (!live) markSlow();
       throw new VtError('NET', e.name === 'AbortError' ? 'vasketur.dk svarer ikke lige nu. Prøv igen.' : 'Ingen forbindelse til vasketur.dk. Tjek dit net.');
     } finally {
@@ -2046,6 +2068,36 @@
     return h;
   }
 
+  function diagReport() {
+    const hms = (t) => { const d = new Date(t); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`; };
+    const day = (t) => isoDay(t).slice(5);
+    const c = navigator.connection || {};
+    const head = [
+      `Vasketid v${VERSION}${DEMO ? ' (testtilstand)' : ''} – fejlrapport ${new Date().toLocaleString('da-DK')}`,
+      `Browser: ${navigator.userAgent}`,
+      `Net: ${navigator.onLine ? 'online' : 'OFFLINE'}${c.effectiveType ? `, ${c.effectiveType}` : ''}${c.rtt != null ? `, rtt ${c.rtt} ms` : ''}${c.downlink != null ? `, ${c.downlink} Mbit/s` : ''}`,
+      `API: ${JSON.stringify({ loggedIn: !!api.guid, broken: api.broken || false, off: !!api.off })} · langsom-besked: ${isSlow() ? 'vises' : 'nej'} · fejl: ${S.error || '-'}`,
+      '',
+    ];
+    const lines = diag.map((e) => `${day(e.t)} ${hms(e.t)} ${e.k.padEnd(4)} ${String(e.op || '').padEnd(28)} ${e.ms != null ? `${String(e.ms).padStart(6)} ms` : '         '} ${e.st != null ? e.st : ''}`.trimEnd());
+    return head.concat(lines).join('\n');
+  }
+  async function copyDiag() {
+    const txt = diagReport();
+    let ok = false;
+    try { await navigator.clipboard.writeText(txt); ok = true; } catch { /* prøv den gamle måde */ }
+    if (!ok) {
+      const ta = document.createElement('textarea');
+      ta.value = txt;
+      ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { ok = document.execCommand('copy'); } catch { /* ignore */ }
+      ta.remove();
+    }
+    toast(ok ? `Fejlrapport kopieret (${diag.length} linjer) – sæt den ind i en besked` : 'Kunne ikke kopiere fejlrapporten');
+  }
+
   function renderSettingsSheet() {
     const list = ordered();
     const rest = unselected();
@@ -2060,7 +2112,7 @@
     const hist = store.get('loginHist', []).filter((t) => Date.now() - t < 24 * 3600000);
     h += `<p class="muted small">Logins det sidste døgn: ${hist.length}${hist.length ? ` (seneste kl. ${hhmmOf(hist[hist.length - 1])})` : ''}.</p>`;
     h += `<p class="muted small ver" data-act="ver">v${VERSION}${DEMO ? ' · testtilstand' : ''}${verHint ? ` · ${esc(verHint)}` : ''}</p>`;
-    h += `<div class="sh-foot"><a class="btn-link small" href="${HELP_URL}" target="_blank" rel="noopener">Hjælp og vejledning</a><button class="btn-link small" data-act="original">Åbn den gamle side</button>`;
+    h += `<div class="sh-foot"><a class="btn-link small" href="${HELP_URL}" target="_blank" rel="noopener">Hjælp og vejledning</a><button class="btn-link small" data-act="original">Åbn den gamle side</button><button class="btn-link small" data-act="copy-diag">Kopiér fejlrapport</button>`;
     if (savedCreds()) h += '<button class="btn-link small" data-act="forget">Glem mit login på denne telefon</button>';
     h += '</div>';
     return h;
@@ -2254,6 +2306,7 @@
       case 'probe': probe(+el.dataset.i); break;
       case 'reprobe': reprobe(); break;
       case 'ver': tapVersion(); break;
+      case 'copy-diag': copyDiag(); break;
       case 'demo-slow': store.set('demoSlow', !demoSlow()); render(); break;
       case 'machine': toggleMachine(el.dataset.label); break;
       case 'machine-own': toggleOwn(el.dataset.no); break;
@@ -2546,6 +2599,9 @@
     S, render: () => render(), refresh, slotsFor, bookingGroups, ordered, todayRows, timings,
     apiState: () => ({ ready: apiReady(), loggedIn: !!api.guid, broken: api.broken, off: api.off }),
     useWeb: (on) => { api.off = !!on; }, // test: tving websiderne for at måle før/efter
+    diag: () => diagReport(), // fejlrapporten som tekst
+    diagLog: diag, // rå log
+    clearDiag: () => { diag.length = 0; store.del('diag'); },
   };
 
   init();
