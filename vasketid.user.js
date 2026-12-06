@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vasketid
 // @namespace    vasketid.nikolaj
-// @version      0.10.7
+// @version      0.10.8
 // @description  Mobilvenligt UI til vasketur.dk (Electrolux web booking): find tid i dine foretrukne vaskerier, book flere maskiner på én gang, se dagens ledige tider.
 // @match        https://web.vasketur.dk/DB0073/*
 // @grant        none
@@ -25,7 +25,7 @@
   const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, maj: 4, jun: 5, jul: 6, aug: 7, sep: 8, okt: 9, nov: 10, dec: 11 };
   const NEXT_BTN = 'ctl00$ContentPlaceHolder1$btCalendarNext';
   const HELP_URL = 'https://bettelej.github.io/vasketid/';
-  const VERSION = '0.10.7'; // skal matche @version øverst
+  const VERSION = '0.10.8'; // skal matche @version øverst
   const SCRIPT_URL = 'https://bettelej.github.io/vasketid/vasketid.user.js';
   // Vaskerierne i den rækkefølge de ligger ned ad bakken – bruges når der skal vises en neutral liste.
   const HILL_ORDER = ['Sokkelundsvej', 'Rytterbakken', 'Svendelodden', 'Mesterstien', 'Smedetoften'];
@@ -1726,7 +1726,8 @@
             sub = ok.map((o) => o.label).join(', ');
           } else if (S.tab === 'status' && (statusLoading === term + '|' + x.from || statusQueue.has(term + '|' + x.from))) sub = 'henter maskiner…';
         }
-        return { from: x.from, to: x.to, now, sub, ...v };
+        // full: kalenderen siger, at alle maskiner er booket – tidsrummet slås ikke op. mineNos: dine maskiner her.
+        return { from: x.from, to: x.to, now, sub, full: !free, mineNos: mine ? mine.items.map((b) => machineNo(b.cells[1])) : [], ...v };
       });
   }
 
@@ -1784,9 +1785,12 @@
   // Det igangværende tidsrum kan kun bestilles ved terminalen, så det slås ikke op. Deler cache med Book.
   const statusKey = (term, from) => `${term}|${dayTs(0)}|${from}`;
   let statusLoading = '';
+  let statusAgain = false; // kaldt igen (fx Opdatér), mens en runde kørte – kør en ny runde bagefter
   const statusQueue = new Set();
   async function loadStatusMachines() {
-    if (statusLoading || S.tab !== 'status' || !passNow()) return;
+    if (statusLoading) { statusAgain = true; return; }
+    statusAgain = false;
+    if (S.tab !== 'status' || !passNow()) return;
     const jobs = [];
     for (const term of ordered()) {
       const c = S.cal[term + '|0'];
@@ -1802,6 +1806,10 @@
     try {
       for (const j of jobs) {
         if (S.tab !== 'status') break;
+        statusQueue.delete(j.term + '|' + j.cell.from);
+        if (toMin(j.cell.from) <= nowMin()) continue; // startet, mens den ventede – kan ikke længere bookes online
+        const fresh = probeCache[statusKey(j.term, j.cell.from)];
+        if (fresh && Date.now() - fresh.at <= PROBE_MS) continue; // Book har lige hentet den
         statusLoading = j.term + '|' + j.cell.from;
         render();
         try {
@@ -1812,13 +1820,13 @@
           else if (['LOGIN', 'BADLOGIN', 'BLOCKED', 'THROTTLE'].includes(e.code)) { handleError(e); break; }
           // andre fejl: rækken viser bare "Ledig" uden maskiner
         }
-        statusQueue.delete(statusLoading);
       }
     } finally {
       statusLoading = '';
       statusQueue.clear();
       render();
     }
+    if (statusAgain) loadStatusMachines(); // Opdatér kan have slettet tidsrum, som denne runde allerede havde hentet
   }
 
   // Vaskemaskiner som fliser: pr. maskine vises, hvornår den næste gang er ledig i dag.
@@ -1826,37 +1834,50 @@
   function washGrid(term, rows) {
     const cur = rows.find((r) => r.now);
     const future = rows.filter((r) => !r.now);
-    // Første tidsrum, hvor vi kender maskinerne, giver listen af maskiner for vaskeriet.
-    const known = future.map((r) => ({ r, hit: probeCache[statusKey(term, r.from)] })).find((x) => x.hit);
+    const hitOf = (r) => probeCache[statusKey(term, r.from)];
+    // Maskinlisten kommer fra det første tidsrum, hvor vi har set maskinerne (et "blev optaget"-svar har ingen).
+    const known = future.map((r) => ({ r, hit: hitOf(r) })).find((x) => x.hit && x.hit.mg.options.length);
     const curNote = cur ? (cur.cls === 'res' ? `Nu ${shortTime(cur.from)}–${shortTime(cur.to)}: din tid`
       : cur.cls === 'ok' ? `Nu ${shortTime(cur.from)}–${shortTime(cur.to)}: ledig – bestil ved terminalen`
       : `Nu ${shortTime(cur.from)}–${shortTime(cur.to)}: optaget`) : '';
+    const nowLine = curNote ? `<p class="muted small nowline">${esc(curNote)}</p>` : '';
+    // Fuldt booket = kalenderen siger det, eller maskinvalget var tomt.
+    const full = (r) => r.full || (hitOf(r) && !hitOf(r).mg.options.length);
+    const mineLines = future.filter((r) => r.mineNos.length)
+      .map((r) => `<p class="muted small">Din tid kl. ${esc(shortTime(r.from))}–${esc(shortTime(r.to))}: ${esc(r.mineNos.map((n) => `Vask ${n}`).join(', '))}</p>`).join('');
     if (!known) {
-      const loading = S.tab === 'status' && statusLoading.startsWith(term + '|');
-      const body = loading ? '<div class="skeleton grid-sk"></div>' : future.length ? '<p class="muted small">Henter…</p>' : '<p class="muted small">Ikke flere vasketider i dag.</p>';
-      return `${curNote ? `<p class="muted small nowline">${esc(curNote)}</p>` : ''}<div class="grp"><div class="grp-h">Vaskemaskiner</div>${body}</div>`;
+      const pending = S.tab === 'status' && (statusLoading.startsWith(term + '|') || [...statusQueue].some((k) => k.startsWith(term + '|')));
+      let body;
+      if (!future.length) body = '<p class="muted small">Ikke flere vasketider i dag.</p>';
+      else if (future.every(full)) body = `<p class="muted small">Alle maskiner er booket resten af dagen.</p>${mineLines}`;
+      else if (pending || S.loading) body = '<div class="skeleton grid-sk"></div>';
+      else body = '<p class="muted small">Kunne ikke hente maskinerne. Tryk Opdatér.</p>';
+      return `${nowLine}<div class="grp"><div class="grp-h">Vaskemaskiner</div>${body}</div>`;
     }
     const names = known.hit.mg.options.map((o) => o.label);
-    // Pr. maskine: find første tidsrum i rækken, hvor den er ledig.
+    // Pr. maskine: gå tidsrummene igennem i rækkefølge, indtil den er ledig. Stop ved et tidsrum, vi ikke kender endnu.
     const tiles = names.map((name) => {
       const no = machineNo(name);
-      let freeFrom = null;
       let bookedTil = null;
       for (const r of future) {
-        const hit = probeCache[statusKey(term, r.from)];
-        if (!hit) continue;
-        const opt = hit.mg.options.find((o) => machineNo(o.label) === no);
-        if (!opt) continue;
-        if (!opt.disabled) { freeFrom = r.from; break; }
-        else bookedTil = r.to;
+        let booked;
+        if (full(r)) booked = true;
+        else {
+          const hit = hitOf(r);
+          const opt = hit && hit.mg.options.find((o) => machineNo(o.label) === no);
+          if (!opt) return bookedTil ? { name, cls: 'neu', label: 'Booket', sub: `til mindst kl. ${shortTime(bookedTil)}` } : { name, cls: 'neu', label: '…', sub: 'henter' };
+          booked = opt.disabled;
+        }
+        if (!booked) return bookedTil ? { name, cls: 'neu', label: 'Ledig', sub: `fra kl. ${shortTime(r.from)}` } : { name, cls: 'neu', label: 'Ledig', sub: `fra kl. ${shortTime(r.from)}`, next: true };
+        if (r.mineNos.includes(no)) return { name, cls: 'res', label: 'Din tid', sub: `kl. ${shortTime(r.from)}–${shortTime(r.to)}` };
+        bookedTil = r.to;
       }
-      if (freeFrom) return { name, cls: 'neu', label: 'Ledig', sub: `fra kl. ${shortTime(freeFrom)}` };
-      if (bookedTil) return { name, cls: 'neu', label: 'Booket', sub: `til kl. ${shortTime(bookedTil)}` };
       return { name, cls: 'run', label: 'Booket', sub: 'resten af dagen' };
     });
-    const free = tiles.filter((t) => t.cls === 'ok').length;
-    const next = known.r.from;
-    return `${curNote ? `<p class="muted small nowline">${esc(curNote)}</p>` : ''}<div class="grp"><div class="grp-h">Vaskemaskiner <span class="muted">${free} af ${names.length} ledige fra kl. ${esc(shortTime(next))}</span></div>
+    // Tælleren gælder det næste tidsrum.
+    const free = tiles.filter((t) => t.next).length;
+    const next = future[0].from;
+    return `${nowLine}<div class="grp"><div class="grp-h">Vaskemaskiner <span class="muted">${free} af ${names.length} ledige fra kl. ${esc(shortTime(next))}</span></div>
       <div class="machines">${tiles.map((t) => `<div class="mach ${t.cls}"><div class="m-name">${esc(t.name)}</div><div class="m-state">${esc(t.label)}</div><div class="m-sub">${esc(t.sub)}</div></div>`).join('')}</div></div>`;
   }
 
