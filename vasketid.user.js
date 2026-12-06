@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vasketid
 // @namespace    vasketid.nikolaj
-// @version      0.11.0
+// @version      0.11.1
 // @description  Mobilvenligt UI til vasketur.dk (Electrolux web booking): find tid i dine foretrukne vaskerier, book flere maskiner på én gang, se dagens ledige tider.
 // @match        https://web.vasketur.dk/DB0073/*
 // @grant        none
@@ -25,7 +25,7 @@
   const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, maj: 4, jun: 5, jul: 6, aug: 7, sep: 8, okt: 9, nov: 10, dec: 11 };
   const NEXT_BTN = 'ctl00$ContentPlaceHolder1$btCalendarNext';
   const HELP_URL = 'https://bettelej.github.io/vasketid/';
-  const VERSION = '0.11.0'; // skal matche @version øverst
+  const VERSION = '0.11.1'; // skal matche @version øverst
   const SCRIPT_URL = 'https://bettelej.github.io/vasketid/vasketid.user.js';
   // Vaskerierne i den rækkefølge de ligger ned ad bakken – bruges når der skal vises en neutral liste.
   const HILL_ORDER = ['Sokkelundsvej', 'Rytterbakken', 'Svendelodden', 'Mesterstien', 'Smedetoften'];
@@ -651,6 +651,8 @@
     const t0 = Date.now();
     // GetMachineGroups (tørretumblere) tager normalt 10–15 s og har sin egen besked – det må ikke tænde "langsom".
     const live = op === 'GetMachineGroups';
+    // Login tager 4–5 s selv på godt net (målt mod den rigtige server) – det er ikke "langsom".
+    const limit = live ? 25000 : op === 'Login' ? 10000 : 4000;
     let r;
     try {
       r = DEMO ? await demoFetch(op, params, ctrl.signal) : await fetch(API_URL, {
@@ -659,7 +661,7 @@
       });
       diagLog({ k: 'api', op, ms: Date.now() - t0, st: r.status });
       // Går et kald hurtigt, forsvinder beskeden om langsomhed igen.
-      if (Date.now() - t0 > (live ? 25000 : 4000)) markSlow();
+      if (Date.now() - t0 > limit) markSlow();
       else if (!live) slowUntil = 0;
     } catch (e) {
       diagLog({ k: 'api', op, ms: Date.now() - t0, st: errText(e) });
